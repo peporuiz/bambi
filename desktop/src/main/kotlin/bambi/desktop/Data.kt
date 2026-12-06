@@ -150,10 +150,11 @@ object Repo {
      * Fuentes para un título. Torrentio, con la clave de Real-Debrid en la ruta, devuelve enlaces
      * que Real-Debrid convierte en descarga directa; basta con pasárselos a un reproductor.
      */
-    suspend fun streams(imdbId: String, season: Int?, episode: Int?, debridToken: String): List<StreamOption> {
+    suspend fun streams(imdbId: String, season: Int?, episode: Int?, debridService: String, debridToken: String): List<StreamOption> {
         val type = if (season != null && episode != null) "series" else "movie"
         val id = if (type == "series") "$imdbId:$season:$episode" else imdbId
-        val config = "realdebrid=" + URLEncoder.encode(debridToken, "UTF-8")
+        val service = if (debridService == "alldebrid") "alldebrid" else "realdebrid"
+        val config = service + "=" + URLEncoder.encode(debridToken, "UTF-8")
         val response = Net.torrentio.streamsWithConfig(config, type, id)
         return response.streams
             .filter { !it.url.isNullOrBlank() }
@@ -162,9 +163,31 @@ object Repo {
                     name = s.name.replace("\n", " · "),
                     detail = s.title.ifBlank { s.description.orEmpty() }.replace("\n", "  "),
                     url = s.url.orEmpty(),
-                    cached = s.name.contains("RD+"),
+                    cached = CACHED_TAG.containsMatchIn(s.name),
                 )
             }
+    }
+
+    private val CACHED_TAG = Regex("\\[\\w+\\+\\]")
+
+    /** Comprueba el token del servicio elegido y devuelve un mensaje para mostrar. */
+    suspend fun testDebrid(service: String, token: String): String {
+        if (service == "alldebrid") {
+            val request = okhttp3.Request.Builder()
+                .url("https://api.alldebrid.com/v4/user?agent=bambi")
+                .header("Authorization", "Bearer $token")
+                .build()
+            val body = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                Net.client.newCall(request).execute().use { it.body?.string().orEmpty() }
+            }
+            return if (body.contains("\"status\":\"success\"") || body.contains("\"status\": \"success\"")) {
+                "AllDebrid correcto"
+            } else {
+                "AllDebrid: la clave no es válida"
+            }
+        }
+        val user = Net.realDebrid.user("Bearer $token")
+        return "Real-Debrid correcto: ${user.username}"
     }
 
     /** Texto legible para errores de red o de claves. */

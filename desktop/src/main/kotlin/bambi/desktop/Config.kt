@@ -8,7 +8,9 @@ import java.io.File
 @Serializable
 data class AppConfig(
     val tmdbKey: String = "",
-    val realDebridToken: String = "",
+    /** realdebrid o alldebrid */
+    val debridService: String = "realdebrid",
+    val debridToken: String = "",
     /** auto, vlc o iina */
     val player: String = "auto",
 )

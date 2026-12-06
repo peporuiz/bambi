@@ -338,11 +338,11 @@ private fun SourcesPanel(request: StreamRequest, imdbId: String?, config: AppCon
     LaunchedEffect(request) {
         if (imdbId == null) {
             error = "No encuentro el identificador IMDb de este título."
-        } else if (config.realDebridToken.isBlank()) {
-            error = "Falta tu token de Real-Debrid. Añádelo en Ajustes."
+        } else if (config.debridToken.isBlank()) {
+            error = "Falta la clave de tu servicio debrid. Añádela en Ajustes."
         } else {
             try {
-                options = Repo.streams(imdbId, request.season, request.episode, config.realDebridToken)
+                options = Repo.streams(imdbId, request.season, request.episode, config.debridService, config.debridToken)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -377,7 +377,7 @@ private fun SourcesPanel(request: StreamRequest, imdbId: String?, config: AppCon
                                 Text(option.detail, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                             }
                             Text(
-                                if (option.cached) "⚡ En caché: empieza al instante" else "Descarga en Real-Debrid: puede tardar",
+                                if (option.cached) "⚡ En caché: empieza al instante" else "No está en caché: puede tardar",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (option.cached) Green else Color(0xFFFFB020),
                             )
@@ -392,7 +392,8 @@ private fun SourcesPanel(request: StreamRequest, imdbId: String?, config: AppCon
 @Composable
 fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
     var tmdb by remember { mutableStateOf(config.tmdbKey) }
-    var debrid by remember { mutableStateOf(config.realDebridToken) }
+    var debrid by remember { mutableStateOf(config.debridToken) }
+    var service by remember { mutableStateOf(config.debridService) }
     var player by remember { mutableStateOf(config.player) }
     var status by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -414,11 +415,23 @@ fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Text("Servicio debrid", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            listOf("realdebrid" to "Real-Debrid", "alldebrid" to "AllDebrid").forEach { (key, label) ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { service = key },
+                ) {
+                    RadioButton(selected = service == key, onClick = { service = key })
+                    Text(label)
+                }
+            }
             OutlinedTextField(
                 value = debrid,
                 onValueChange = { debrid = it },
-                label = { Text("Token de Real-Debrid") },
-                supportingText = { Text("Lo encuentras en real-debrid.com/apitoken") },
+                label = { Text(if (service == "alldebrid") "Clave API de AllDebrid" else "Token de Real-Debrid") },
+                supportingText = {
+                    Text(if (service == "alldebrid") "La creas en alldebrid.com/apikeys" else "Lo encuentras en real-debrid.com/apitoken")
+                },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
@@ -444,15 +457,14 @@ fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
                     scope.launch {
                         status = "Comprobando…"
                         status = try {
-                            val user = Net.realDebrid.user("Bearer " + debrid.trim())
-                            "Real-Debrid correcto: ${user.username}"
+                            Repo.testDebrid(service, debrid.trim())
                         } catch (e: Exception) {
-                            "Real-Debrid: " + Repo.explain(e)
+                            Repo.explain(e)
                         }
                     }
-                }) { Text("Probar Real-Debrid") }
+                }) { Text("Probar clave") }
                 Button(onClick = {
-                    onSave(AppConfig(tmdb.trim(), debrid.trim(), player))
+                    onSave(AppConfig(tmdb.trim(), service, debrid.trim(), player))
                 }) { Text("Guardar") }
             }
             status?.let { Text(it) }
