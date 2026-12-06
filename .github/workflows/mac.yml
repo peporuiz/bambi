@@ -1,0 +1,61 @@
+# Compila la app de escritorio para Mac (Apple Silicon) y la deja como .dmg descargable.
+name: Mac app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/**"
+      - "core/model/**"
+      - "core/network/**"
+      - ".github/workflows/mac.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Build the app
+        working-directory: desktop
+        run: gradle --no-daemon createDistributable
+
+      - name: Sign (ad hoc) and create the dmg
+        run: |
+          set -euo pipefail
+          APP=$(find desktop/build/compose/binaries/main/app -maxdepth 2 -name "Bambi.app" | head -n 1)
+          test -d "$APP"
+          # Firma "ad hoc": sin certificado de Apple, pero los Mac con chip Apple la exigen para abrir la app.
+          codesign --force --deep --sign - "$APP" || echo "codesign ha fallado; se continúa sin firma"
+          mkdir -p dist/dmgroot
+          cp -R "$APP" dist/dmgroot/
+          ln -s /Applications dist/dmgroot/Applications
+          hdiutil create -volname "Bambi" -srcfolder dist/dmgroot -ov -format UDZO dist/Bambi-mac.dmg
+          ditto -c -k --keepParent "$APP" dist/Bambi-mac-app.zip
+          ls -la dist
+
+      - name: Upload the dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bambi-mac
+          path: |
+            dist/Bambi-mac.dmg
+            dist/Bambi-mac-app.zip
+          retention-days: 14
