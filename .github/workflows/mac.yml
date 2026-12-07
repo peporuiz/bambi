@@ -33,6 +33,20 @@ jobs:
         with:
           gradle-version: "8.14.3"
 
+      - name: Create app icon
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          SRC=desktop/src/main/resources/bambi_logo.png
+          SET=icon.iconset
+          mkdir -p "$SET" desktop/packaging
+          for s in 16 32 128 256 512; do
+            sips -z $s $s "$SRC" --out "$SET/icon_${s}x${s}.png" > /dev/null
+            d=$((s*2))
+            sips -z $d $d "$SRC" --out "$SET/icon_${s}x${s}@2x.png" > /dev/null
+          done
+          iconutil -c icns "$SET" -o desktop/packaging/icon.icns
+
       - name: Build the app
         working-directory: desktop
         run: gradle --no-daemon createDistributable
