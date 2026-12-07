@@ -45,6 +45,9 @@ compose.desktop {
             macOS {
                 bundleID = "com.shieldstream.bambi.desktop"
                 dockName = "Bambi"
+                // El icono lo genera el workflow (packaging/icon.icns); si no existe, se usa el de Java.
+                val icon = file("packaging/icon.icns")
+                if (icon.exists()) iconFile.set(icon)
             }
         }
     }

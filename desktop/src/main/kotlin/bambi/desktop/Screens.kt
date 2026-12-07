@@ -2,15 +2,21 @@
 
 package bambi.desktop
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,14 +28,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -38,9 +45,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,19 +57,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.shieldstream.tv.network.dto.TmdbEpisodeDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private val EsLocale: Locale = Locale.forLanguageTag("es-ES")
+
+private fun oneDecimal(value: Double): String = String.format(EsLocale, "%.1f", value)
 
 /** Datos que se conservan al ir a una ficha y volver (para no recargar ni perder el scroll). */
-class HomeCache {
+class SectionCache {
     var rows by mutableStateOf<List<PosterRow>?>(null)
     var loadedKey by mutableStateOf("")
     val listState = LazyListState()
@@ -71,46 +91,295 @@ class SearchCache {
     var results by mutableStateOf<List<Poster>>(emptyList())
 }
 
-private val Green = Color(0xFF46D369)
+/** Deja que una pantalla (la ficha) gestione la tecla Esc antes que la navegación general. */
+class BackHub {
+    var handler: (() -> Boolean)? = null
+}
 
 @Composable
 private fun Loading() {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+    FillBox { CircularProgressIndicator(color = Color.White) }
 }
 
 @Composable
 private fun Message(text: String) {
-    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-        Text(text, style = MaterialTheme.typography.bodyLarge)
+    FillBox(Modifier.padding(32.dp)) {
+        Text(text, style = MaterialTheme.typography.bodyLarge, color = AppColors.Grey, textAlign = TextAlign.Center)
+    }
+}
+
+// ───────────────────────── Pósteres y filas ─────────────────────────
+
+@Composable
+fun PosterCard(
+    p: Poster,
+    onOpen: (Poster) -> Unit,
+    width: Dp? = 150.dp,
+    caption: Boolean = false,
+) {
+    val hover = rememberHover(true) { onOpen(p) }
+    val scale = hoverScale(hover.hovered, 1.08f)
+    val shape = RoundedCornerShape(6.dp)
+    Column((if (width != null) Modifier.width(width) else Modifier.fillMaxWidth()).zIndex(if (hover.hovered) 1f else 0f)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(2f / 3f)
+                .then(hover.modifier)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+                .clip(shape)
+                .background(AppColors.Placeholder)
+                .then(if (hover.hovered) Modifier.border(2.dp, Color.White, shape) else Modifier),
+        ) {
+            if (p.poster != null) {
+                RemoteImage(TmdbImages.poster(p.poster), Modifier.fillMaxSize())
+            } else {
+                Text(
+                    p.title,
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.Center).padding(8.dp),
+                )
+            }
+        }
+        if (caption) {
+            Spacer(Modifier.height(6.dp))
+            Text(p.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            val meta = listOfNotNull(
+                p.year.ifBlank { null },
+                if (p.rating > 0) "★ " + oneDecimal(p.rating) else null,
+            ).joinToString("   ")
+            Text(meta, style = MaterialTheme.typography.bodySmall, color = AppColors.Grey)
+        }
     }
 }
 
 @Composable
-fun PosterCard(p: Poster, onOpen: (Poster) -> Unit) {
-    Column(Modifier.width(150.dp).clickable { onOpen(p) }) {
-        RemoteImage(
-            TmdbImages.poster(p.poster),
-            Modifier.size(width = 150.dp, height = 225.dp).clip(RoundedCornerShape(8.dp)),
+private fun PosterRowView(row: PosterRow, onOpen: (Poster) -> Unit) {
+    Column {
+        Text(
+            row.title,
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.padding(start = 28.dp, top = 10.dp),
         )
-        Spacer(Modifier.height(6.dp))
-        Text(p.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-        val meta = listOfNotNull(
-            p.year.ifBlank { null },
-            if (p.rating > 0) "★ " + "%.1f".format(p.rating) else null,
-        ).joinToString("   ")
-        Text(meta, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(row.items) { poster -> PosterCard(poster, onOpen) }
+        }
+    }
+}
+
+// ───────────────────────── Portada del Inicio ─────────────────────────
+
+@Composable
+private fun FeaturedCarousel(items: List<Poster>, onOpen: (Poster) -> Unit) {
+    var index by remember(items) { mutableIntStateOf(0) }
+    LaunchedEffect(index, items) {
+        if (items.size > 1) {
+            delay(10_000)
+            index = (index + 1) % items.size
+        }
+    }
+    val current = items[index.coerceIn(items.indices)]
+    val hover = rememberHover(true) { onOpen(current) }
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 28.dp)
+            .height(460.dp)
+            .clip(shape)
+            .then(if (hover.hovered) Modifier.border(3.dp, Color.White, shape) else Modifier)
+            .then(hover.modifier),
+    ) {
+        Crossfade(targetState = current, animationSpec = tween(500), label = "featured") { featured ->
+            FeaturedSlide(featured)
+        }
+        if (items.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
+            ) {
+                items.indices.forEach { i ->
+                    val dot = rememberHover(true) { index = i }
+                    Box(dot.modifier.padding(horizontal = 2.dp, vertical = 6.dp)) {
+                        Box(
+                            Modifier
+                                .size(width = if (i == index) 18.dp else 6.dp, height = 6.dp)
+                                .background(
+                                    if (i == index) Color.White else Color.White.copy(alpha = 0.4f),
+                                    CircleShape,
+                                ),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-fun HomeScreen(config: AppConfig, cache: HomeCache, onOpen: (Poster) -> Unit) {
+private fun FeaturedSlide(item: Poster) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF111114))) {
+        RemoteImage(TmdbImages.backdrop(item.backdrop ?: item.poster), Modifier.fillMaxSize())
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.horizontalGradient(
+                    0f to Color.Black.copy(alpha = 0.85f),
+                    0.45f to Color.Black.copy(alpha = 0.35f),
+                    0.75f to Color.Transparent,
+                ),
+            ),
+        )
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.verticalGradient(0.5f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.85f)),
+            ),
+        )
+        Column(
+            Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth(0.6f)
+                .padding(start = 32.dp, bottom = 32.dp),
+        ) {
+            Text(
+                text = item.title.uppercase(EsLocale),
+                fontFamily = Assets.display,
+                fontSize = 54.sp,
+                lineHeight = 52.sp,
+                color = Color.White,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = listOfNotNull(
+                        if (item.isTv) "Serie" else "Película",
+                        Repo.genreName(item),
+                        item.year.ifBlank { null },
+                    ).joinToString("  •  "),
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                )
+                if (item.rating > 0) {
+                    Spacer(Modifier.width(14.dp))
+                    Text("★", color = AppColors.Gold, style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        oneDecimal(item.rating),
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    )
+                }
+            }
+        }
+        val acclaimed = item.rating >= 8.0
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 28.dp, bottom = 32.dp)
+                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+        ) {
+            GlyphIcon(
+                if (acclaimed) Glyph.Star else Glyph.Trending,
+                if (acclaimed) AppColors.Gold else AppColors.Orange,
+                size = 18.dp,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (acclaimed) "Aclamada" else "Tendencia",
+                color = Color.White,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+            )
+        }
+    }
+}
+
+// ───────────────────────── Botones de categoría ─────────────────────────
+
+@Composable
+private fun CategoryChip(label: String, icon: Glyph?, onClick: () -> Unit) {
+    val hover = rememberHover(true, onClick)
+    val scale = hoverScale(hover.hovered, 1.05f)
+    val shape = RoundedCornerShape(10.dp)
+    val fg = if (hover.hovered) Color.Black else Color.White
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .height(48.dp)
+            .widthIn(min = 132.dp)
+            .background(
+                brush = if (hover.hovered) {
+                    Brush.verticalGradient(listOf(Color.White, Color.White))
+                } else {
+                    Brush.verticalGradient(listOf(Color(0xFF2A2C3C), Color(0xFF17181F)))
+                },
+                shape = shape,
+            )
+            .border(1.dp, Color.White.copy(alpha = if (hover.hovered) 0f else 0.12f), shape)
+            .then(hover.modifier)
+            .padding(horizontal = 22.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                GlyphIcon(icon, fg, size = 22.dp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                text = label.uppercase(EsLocale),
+                fontFamily = Assets.display,
+                fontSize = 25.sp,
+                letterSpacing = 0.6.sp,
+                color = fg,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CategoryChips(onCategory: (Repo.CategorySpec) -> Unit, onSurprise: () -> Unit) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 28.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item { CategoryChip("Sorpréndeme", Glyph.Bolt, onSurprise) }
+        items(Repo.categories) { spec -> CategoryChip(spec.title, null) { onCategory(spec) } }
+    }
+}
+
+// ───────────────────────── Inicio, Películas y Series ─────────────────────────
+
+@Composable
+fun SectionScreen(
+    section: Repo.Section,
+    config: AppConfig,
+    cache: SectionCache,
+    onOpen: (Poster) -> Unit,
+    onCategory: (Repo.CategorySpec) -> Unit,
+    onSurprise: () -> Unit,
+) {
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(config.tmdbKey) {
         if (cache.rows == null || cache.loadedKey != config.tmdbKey) {
             error = null
             cache.rows = null
             try {
-                cache.rows = Repo.home(config.tmdbKey)
+                cache.rows = Repo.section(config.tmdbKey, section)
                 cache.loadedKey = config.tmdbKey
             } catch (e: CancellationException) {
                 throw e
@@ -124,23 +393,63 @@ fun HomeScreen(config: AppConfig, cache: HomeCache, onOpen: (Poster) -> Unit) {
     when {
         err != null -> Message(err)
         rows == null -> Loading()
-        else -> LazyColumn(
-            state = cache.listState,
-            contentPadding = PaddingValues(20.dp),
-            verticalArrangement = Arrangement.spacedBy(24.dp),
-        ) {
-            items(rows) { row ->
-                Column {
-                    Text(row.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(10.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        items(row.items) { poster -> PosterCard(poster, onOpen) }
-                    }
+        rows.isEmpty() -> Message("No se han podido cargar títulos.")
+        else -> {
+            val featured = remember(rows) { rows.first().items.filter { it.backdrop != null }.take(6) }
+            LazyColumn(
+                state = cache.listState,
+                contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
+            ) {
+                if (featured.isNotEmpty()) {
+                    item { FeaturedCarousel(featured, onOpen) }
                 }
+                if (section == Repo.Section.HOME) {
+                    item { CategoryChips(onCategory, onSurprise) }
+                }
+                items(rows) { row -> PosterRowView(row, onOpen) }
             }
         }
     }
 }
+
+@Composable
+fun CategoryScreen(spec: Repo.CategorySpec, config: AppConfig, onOpen: (Poster) -> Unit) {
+    var posters by remember(spec.id) { mutableStateOf<List<Poster>?>(null) }
+    var error by remember(spec.id) { mutableStateOf<String?>(null) }
+    LaunchedEffect(spec.id, config.tmdbKey) {
+        try {
+            posters = Repo.category(config.tmdbKey, spec.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = Repo.explain(e)
+        }
+    }
+    val err = error
+    val list = posters
+    when {
+        err != null -> Message(err)
+        list == null -> Loading()
+        else -> LazyVerticalGrid(
+            columns = GridCells.Adaptive(150.dp),
+            contentPadding = PaddingValues(start = 28.dp, end = 28.dp, top = 8.dp, bottom = 40.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                    spec.title.uppercase(EsLocale),
+                    fontFamily = Assets.display,
+                    fontSize = 44.sp,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
+            gridItems(list) { poster -> PosterCard(poster, onOpen, width = null) }
+        }
+    }
+}
+
+// ───────────────────────── Buscar ─────────────────────────
 
 @Composable
 fun SearchScreen(config: AppConfig, cache: SearchCache, onOpen: (Poster) -> Unit) {
@@ -170,217 +479,526 @@ fun SearchScreen(config: AppConfig, cache: SearchCache, onOpen: (Poster) -> Unit
         OutlinedTextField(
             value = cache.query,
             onValueChange = { cache.query = it },
-            label = { Text("Buscar películas y series") },
+            placeholder = { Text("Buscar películas y series") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(20.dp),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 16.dp),
         )
         val err = error
         when {
             err != null -> Message(err)
             loading -> Loading()
+            cache.query.trim().length >= 2 && cache.results.isEmpty() -> Message("Sin resultados.")
             else -> LazyVerticalGrid(
                 columns = GridCells.Adaptive(150.dp),
-                contentPadding = PaddingValues(20.dp),
+                contentPadding = PaddingValues(start = 28.dp, end = 28.dp, bottom = 40.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                gridItems(cache.results) { poster -> PosterCard(poster, onOpen) }
+                gridItems(cache.results) { poster -> PosterCard(poster, onOpen, width = null, caption = true) }
             }
         }
     }
 }
 
-private data class StreamRequest(val season: Int?, val episode: Int?, val label: String)
+// ───────────────────────── Ficha ─────────────────────────
+
+private data class Req(val season: Int?, val episode: Int?)
+
+private fun formatRuntime(minutes: Int): String {
+    val h = minutes / 60
+    val m = minutes % 60
+    return when {
+        h == 0 -> "$m min"
+        m == 0 -> "$h h"
+        else -> "$h h $m min"
+    }
+}
+
+/** Fecha de un episodio que aún no se ha estrenado (los ya emitidos no la enseñan, como en la app original). */
+private fun upcomingDate(airDate: String?): String? {
+    if (airDate.isNullOrBlank()) return null
+    return runCatching {
+        val date = java.time.LocalDate.parse(airDate)
+        if (date.isAfter(java.time.LocalDate.now())) {
+            date.format(java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy", EsLocale))
+        } else {
+            null
+        }
+    }.getOrNull()
+}
 
 @Composable
-fun DetailScreen(base: Poster, config: AppConfig) {
+fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Unit) {
     var detail by remember(base) { mutableStateOf<Detail?>(null) }
     var error by remember(base) { mutableStateOf<String?>(null) }
-    var request by remember(base) { mutableStateOf<StreamRequest?>(null) }
+    var season by remember(base) { mutableIntStateOf(1) }
+    var episodes by remember(base) { mutableStateOf<List<TmdbEpisodeDto>?>(null) }
+    var episodesError by remember(base) { mutableStateOf<String?>(null) }
+    var selected by remember(base) { mutableStateOf<TmdbEpisodeDto?>(null) }
+    var panelOpen by remember(base) { mutableStateOf(false) }
+    var message by remember(base) { mutableStateOf<String?>(null) }
+    var busy by remember(base) { mutableStateOf(false) }
+    var playing by remember(base) { mutableStateOf(false) }
+    var sourcesError by remember(base) { mutableStateOf<String?>(null) }
+    var panelReq by remember(base) { mutableStateOf<Req?>(null) }
+    val loaded = remember(base) { mutableStateMapOf<Req, List<StreamOption>>() }
+    val scope = rememberCoroutineScope()
+
     LaunchedEffect(base) {
         try {
-            detail = Repo.detail(base, config.tmdbKey)
+            val d = Repo.detail(base, config.tmdbKey)
+            detail = d
+            if (base.isTv) season = d.seasons.firstOrNull() ?: 1
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             error = Repo.explain(e)
         }
     }
-    val d = detail
-    val poster = d?.poster ?: base
-    val err = error
-
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        RemoteImage(
-            TmdbImages.backdrop(poster.backdrop ?: poster.poster),
-            Modifier.fillMaxWidth().height(300.dp),
-        )
-        Row(Modifier.padding(24.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-            RemoteImage(
-                TmdbImages.poster(poster.poster),
-                Modifier.size(width = 200.dp, height = 300.dp).clip(RoundedCornerShape(10.dp)),
-            )
-            Column(Modifier.weight(1f)) {
-                Text(poster.title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                val meta = listOfNotNull(
-                    if (poster.isTv) "Serie" else "Película",
-                    poster.year.ifBlank { null },
-                    if (poster.rating > 0) "★ " + "%.1f".format(poster.rating) else null,
-                    d?.genres?.ifBlank { null },
-                ).joinToString("  ·  ")
-                Text(meta, style = MaterialTheme.typography.bodyMedium, color = Green)
-                d?.tagline?.takeIf { it.isNotBlank() }?.let {
-                    Spacer(Modifier.height(6.dp))
-                    Text(it, fontStyle = FontStyle.Italic, color = Color.Gray)
-                }
-                Spacer(Modifier.height(12.dp))
-                Text(poster.overview, style = MaterialTheme.typography.bodyLarge)
-                Spacer(Modifier.height(18.dp))
-                when {
-                    err != null -> Text(err, color = MaterialTheme.colorScheme.error)
-                    d == null -> CircularProgressIndicator()
-                    !poster.isTv -> Button(onClick = { request = StreamRequest(null, null, poster.title) }) {
-                        Text("Ver fuentes")
-                    }
-                }
-            }
-        }
-        if (d != null && poster.isTv) {
-            SeasonsSection(poster.id, d.seasons, config) { season, episode, label ->
-                request = StreamRequest(season, episode, label)
-            }
-        }
-        val req = request
-        if (d != null && req != null) {
-            SourcesPanel(req, d.imdbId, config)
-        }
-        Spacer(Modifier.height(40.dp))
-    }
-}
-
-@Composable
-private fun SeasonsSection(
-    tvId: Int,
-    seasons: List<Int>,
-    config: AppConfig,
-    onEpisode: (Int, Int, String) -> Unit,
-) {
-    var selected by remember(tvId) { mutableIntStateOf(seasons.firstOrNull() ?: 1) }
-    var episodes by remember(tvId, selected) { mutableStateOf<List<TmdbEpisodeDto>?>(null) }
-    var error by remember(tvId, selected) { mutableStateOf<String?>(null) }
-    LaunchedEffect(tvId, selected) {
-        try {
-            episodes = Repo.episodes(tvId, selected, config.tmdbKey)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = Repo.explain(e)
-        }
-    }
-    Column(Modifier.padding(horizontal = 24.dp)) {
-        Text("Temporadas", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            seasons.forEach { s ->
-                if (s == selected) {
-                    Button(onClick = { selected = s }) { Text("T$s") }
-                } else {
-                    OutlinedButton(onClick = { selected = s }) { Text("T$s") }
-                }
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        val err = error
-        val list = episodes
-        when {
-            err != null -> Text(err, color = MaterialTheme.colorScheme.error)
-            list == null -> CircularProgressIndicator()
-            else -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                list.forEach { ep ->
-                    Card(
-                        Modifier.fillMaxWidth().clickable {
-                            onEpisode(selected, ep.episode_number, "T$selected E${ep.episode_number}")
-                        },
-                    ) {
-                        Row(Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            RemoteImage(
-                                TmdbImages.still(ep.still_path),
-                                Modifier.size(width = 160.dp, height = 90.dp).clip(RoundedCornerShape(6.dp)),
-                            )
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "${ep.episode_number}. ${ep.name}",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text(
-                                    ep.overview,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.Gray,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SourcesPanel(request: StreamRequest, imdbId: String?, config: AppConfig) {
-    var options by remember(request) { mutableStateOf<List<StreamOption>?>(null) }
-    var error by remember(request) { mutableStateOf<String?>(null) }
-    var info by remember(request) { mutableStateOf<String?>(null) }
-    LaunchedEffect(request) {
-        if (imdbId == null) {
-            error = "No encuentro el identificador IMDb de este título."
-        } else if (config.debridToken.isBlank()) {
-            error = "Falta la clave de tu servicio debrid. Añádela en Ajustes."
-        } else {
+    val hasDetail = detail != null
+    LaunchedEffect(base, hasDetail, season) {
+        if (base.isTv && hasDetail) {
+            episodes = null
+            episodesError = null
             try {
-                options = Repo.streams(imdbId, request.season, request.episode, config.debridService, config.debridToken)
+                val list = Repo.episodes(base.id, season, config.tmdbKey)
+                episodes = list
+                selected = list.firstOrNull()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = Repo.explain(e)
+                episodesError = Repo.explain(e)
             }
         }
     }
-    Column(Modifier.padding(horizontal = 24.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            "Fuentes · ${request.label}",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
+    DisposableEffect(panelOpen) {
+        hub.handler = if (panelOpen) ({ panelOpen = false; true }) else null
+        onDispose { hub.handler = null }
+    }
+
+    fun reqFor(episode: TmdbEpisodeDto?): Req? =
+        if (!base.isTv) Req(null, null) else episode?.let { Req(season, it.episode_number) }
+
+    fun fetch(req: Req, then: (List<StreamOption>) -> Unit = {}) {
+        val imdb = detail?.imdbId
+        if (imdb == null) {
+            sourcesError = "No encuentro el identificador IMDb de este título."
+            playing = false
+            return
+        }
+        if (config.debridToken.isBlank()) {
+            sourcesError = "Falta la clave de tu servicio debrid. Añádela en Ajustes."
+            playing = false
+            return
+        }
+        val cached = loaded[req]
+        if (cached != null) {
+            sourcesError = null
+            then(cached)
+            playing = false
+            return
+        }
+        scope.launch {
+            busy = true
+            sourcesError = null
+            try {
+                val list = Repo.streams(imdb, req.season, req.episode, config.debridService, config.debridToken)
+                loaded[req] = list
+                then(list)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                sourcesError = Repo.explain(e)
+            }
+            busy = false
+            playing = false
+        }
+    }
+
+    fun playOption(option: StreamOption) {
+        message = ExternalPlayer.open(option.url, config.player)
+            .fold({ "Abierto en $it" }, { it.message ?: "No se pudo abrir el reproductor." })
+    }
+
+    fun playBest(req: Req) {
+        playing = true
+        message = null
+        panelReq = req
+        fetch(req) { list ->
+            val best = Repo.sortSources(list, false).firstOrNull()
+            if (best == null) message = "No hay fuentes para este título." else playOption(best)
+        }
+    }
+
+    fun openSources(req: Req) {
+        panelReq = req
+        message = null
+        panelOpen = true
+        fetch(req)
+    }
+
+    val poster = detail?.poster ?: base
+    val d = detail
+    val err = error
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        RemoteImage(TmdbImages.backdrop(poster.backdrop ?: poster.poster), Modifier.fillMaxSize())
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.horizontalGradient(
+                    0f to Color.Black,
+                    0.40f to Color.Black.copy(alpha = 0.85f),
+                    0.75f to Color.Transparent,
+                ),
+            ),
         )
-        val err = error
-        val list = options
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.40f to Color.Transparent, 1f to Color.Black)))
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(top = 84.dp, bottom = 72.dp),
+        ) {
+            Column(Modifier.padding(horizontal = 56.dp).widthIn(max = 640.dp)) {
+                Text(
+                    text = poster.title,
+                    style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (poster.rating > 0) {
+                        Text(
+                            "${(poster.rating * 10).roundToInt()}%",
+                            color = AppColors.Success,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                    }
+                    if (poster.year.isNotBlank()) {
+                        Text(poster.year, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.width(14.dp))
+                    }
+                    val duration = when {
+                        d == null -> null
+                        poster.isTv && d.seasons.isNotEmpty() ->
+                            if (d.seasons.size == 1) "1 temporada" else "${d.seasons.size} temporadas"
+                        !poster.isTv -> d.runtime?.let { formatRuntime(it) }
+                        else -> null
+                    }
+                    if (duration != null) {
+                        Text(duration, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.width(14.dp))
+                    }
+                    if (poster.isTv) Badge("SERIE")
+                }
+                if (d != null && d.genres.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        d.genres.split(" · ").take(4).joinToString("  ·  "),
+                        color = AppColors.Grey,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = poster.overview.ifBlank { d?.tagline.orEmpty() },
+                    color = Color.White.copy(alpha = 0.9f),
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(20.dp))
+
+                if (err != null) {
+                    Text(err, color = MaterialTheme.colorScheme.error)
+                } else {
+                    val episodeCode = selected?.takeIf { poster.isTv }?.let { " T$season E${it.episode_number}" }.orEmpty()
+                    val activeReq = reqFor(selected)
+                    val ready = d != null && activeReq != null
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        BambiButton(
+                            text = if (playing) "Preparando…" else "Reproducir$episodeCode",
+                            icon = Glyph.Play,
+                            enabled = ready && !playing,
+                            onClick = { activeReq?.let { playBest(it) } },
+                        )
+                        BambiButton(
+                            text = "Fuentes",
+                            icon = Glyph.List,
+                            enabled = ready,
+                            onClick = { activeReq?.let { openSources(it) } },
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    SourcesStatus(
+                        message = message,
+                        busy = busy,
+                        error = sourcesError,
+                        list = activeReq?.let { loaded[it] },
+                    )
+                }
+            }
+
+            if (poster.isTv && d != null) {
+                Spacer(Modifier.height(28.dp))
+                SeasonsAndEpisodes(
+                    seasons = d.seasons,
+                    season = season,
+                    onSeason = { season = it },
+                    episodes = episodes,
+                    error = episodesError,
+                    selected = selected,
+                    playing = playing,
+                    onEpisode = { episode ->
+                        selected = episode
+                        playBest(Req(season, episode.episode_number))
+                    },
+                )
+            }
+        }
+
+        BambiButton(
+            text = "‹  Atrás",
+            onClick = onBack,
+            modifier = Modifier.align(Alignment.TopStart).padding(start = 24.dp, top = 20.dp),
+        )
+
+        if (panelOpen) {
+            val req = panelReq
+            SourcesPanel(
+                list = req?.let { loaded[it] },
+                busy = busy,
+                error = sourcesError,
+                subtitle = selected?.takeIf { poster.isTv }?.let { "T$season E${it.episode_number} · ${it.name}" },
+                onPick = { option ->
+                    panelOpen = false
+                    playOption(option)
+                },
+                onClose = { panelOpen = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourcesStatus(message: String?, busy: Boolean, error: String?, list: List<StreamOption>?) {
+    val grey = AppColors.Grey
+    when {
+        message != null -> Text(message, color = grey, style = MaterialTheme.typography.bodyMedium)
+        busy -> Text("Buscando fuentes…", color = grey, style = MaterialTheme.typography.bodyMedium)
+        error != null -> Text(error, color = grey, style = MaterialTheme.typography.bodyMedium)
+        list != null && list.isEmpty() ->
+            Text("No hay fuentes para este título.", color = grey, style = MaterialTheme.typography.bodyMedium)
+        list != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+            GlyphIcon(Glyph.List, grey, size = 18.dp)
+            Spacer(Modifier.width(5.dp))
+            Text(list.size.toString(), color = grey, style = MaterialTheme.typography.bodyMedium)
+            val cached = list.count { it.cached }
+            if (cached > 0) {
+                Spacer(Modifier.width(14.dp))
+                GlyphIcon(Glyph.Bolt, grey, size = 18.dp)
+                Spacer(Modifier.width(4.dp))
+                Text(cached.toString(), color = grey, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        else -> Spacer(Modifier.height(1.dp))
+    }
+}
+
+// ───────────────────────── Temporadas y episodios ─────────────────────────
+
+@Composable
+private fun SeasonsAndEpisodes(
+    seasons: List<Int>,
+    season: Int,
+    onSeason: (Int) -> Unit,
+    episodes: List<TmdbEpisodeDto>?,
+    error: String?,
+    selected: TmdbEpisodeDto?,
+    playing: Boolean,
+    onEpisode: (TmdbEpisodeDto) -> Unit,
+) {
+    Column {
+        if (seasons.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 56.dp),
+            ) {
+                seasons.forEach { s -> PillChip("Temporada $s", selected = s == season, onClick = { onSeason(s) }) }
+            }
+            Spacer(Modifier.height(10.dp))
+        } else {
+            Text(
+                "Episodios",
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                modifier = Modifier.padding(start = 56.dp, bottom = 10.dp),
+            )
+        }
         when {
-            err != null -> Text(err, color = MaterialTheme.colorScheme.error)
-            list == null -> CircularProgressIndicator()
-            list.isEmpty() -> Text("No hay fuentes disponibles para este título.")
-            else -> {
-                info?.let { Text(it, color = Green) }
-                list.sortedByDescending { it.cached }.forEach { option ->
-                    Card(
-                        Modifier.fillMaxWidth().clickable {
-                            info = ExternalPlayer.open(option.url, config.player)
-                                .fold({ "Abierto en $it" }, { it.message ?: "No se pudo abrir el reproductor." })
-                        },
+            error != null -> Text(error, color = AppColors.Grey, modifier = Modifier.padding(start = 56.dp))
+            episodes == null -> Text("Cargando episodios…", color = AppColors.Grey, modifier = Modifier.padding(start = 56.dp))
+            else -> LazyRow(
+                contentPadding = PaddingValues(horizontal = 56.dp, vertical = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                items(episodes) { episode ->
+                    EpisodeCard(
+                        episode = episode,
+                        selected = episode.episode_number == selected?.episode_number,
+                        loading = playing && episode.episode_number == selected?.episode_number,
+                        onClick = { onEpisode(episode) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeCard(episode: TmdbEpisodeDto, selected: Boolean, loading: Boolean, onClick: () -> Unit) {
+    val hover = rememberHover(true, onClick)
+    val scale = hoverScale(hover.hovered, 1.05f)
+    val shape = RoundedCornerShape(6.dp)
+    Column(
+        Modifier
+            .width(220.dp)
+            .zIndex(if (hover.hovered) 1f else 0f)
+            .then(hover.modifier)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            },
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(shape)
+                .background(AppColors.Placeholder)
+                .then(if (hover.hovered) Modifier.border(2.dp, Color.White, shape) else Modifier),
+        ) {
+            if (episode.still_path != null) {
+                RemoteImage(TmdbImages.still(episode.still_path), Modifier.fillMaxSize())
+            }
+            if (hover.hovered || loading) {
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.6f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (loading) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                    } else {
+                        GlyphIcon(Glyph.Play, Color.White, size = 22.dp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "${episode.episode_number}. ${episode.name}",
+            color = if (selected || hover.hovered) Color.White else Color.White.copy(alpha = 0.8f),
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val meta = listOfNotNull(
+            episode.runtime?.takeIf { it > 0 }?.let { "$it min" },
+            upcomingDate(episode.air_date),
+        ).joinToString(" · ")
+        if (meta.isNotEmpty()) {
+            Text(meta, color = AppColors.Grey, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+// ───────────────────────── Panel de fuentes ─────────────────────────
+
+@Composable
+private fun SourcesPanel(
+    list: List<StreamOption>?,
+    busy: Boolean,
+    error: String?,
+    subtitle: String?,
+    onPick: (StreamOption) -> Unit,
+    onClose: () -> Unit,
+) {
+    var spanishOnly by remember { mutableStateOf(false) }
+    val sorted = list?.let { Repo.sortSources(it, spanishOnly) }
+    val autoPick = list?.let { Repo.sortSources(it, false).firstOrNull() }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClose),
+    ) {
+        Column(
+            Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(520.dp)
+                .background(AppColors.BackgroundRaised.copy(alpha = 0.97f))
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {})
+                .padding(top = 32.dp, start = 24.dp, end = 24.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Elige una fuente",
+                    color = Color.White,
+                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.weight(1f),
+                )
+                PillChip("Solo castellano", selected = spanishOnly, onClick = { spanishOnly = !spanishOnly })
+                Spacer(Modifier.width(8.dp))
+                PillChip("Cerrar", selected = false, onClick = onClose)
+            }
+            if (subtitle != null) {
+                Text(subtitle, color = AppColors.Grey, style = MaterialTheme.typography.bodyMedium)
+            }
+            Spacer(Modifier.height(14.dp))
+            when {
+                error != null -> Text(error, color = AppColors.Grey)
+                sorted == null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (busy) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("Buscando fuentes…", color = AppColors.Grey)
+                }
+                sorted.isEmpty() -> Text(
+                    if (spanishOnly && !list.isNullOrEmpty()) "Ninguna fuente en castellano." else "No hay fuentes para este título.",
+                    color = AppColors.Grey,
+                )
+                else -> {
+                    Text(
+                        "${sorted.size} de ${list?.size ?: sorted.size} fuentes",
+                        color = AppColors.Grey,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(bottom = 32.dp),
                     ) {
-                        Column(Modifier.padding(12.dp)) {
-                            Text(option.name, fontWeight = FontWeight.Bold)
-                            if (option.detail.isNotBlank()) {
-                                Text(option.detail, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                        items(sorted) { option ->
+                            Column {
+                                if (option === autoPick) {
+                                    Text(
+                                        "Se reproduce con Reproducir",
+                                        color = AppColors.Accent,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp, top = 2.dp),
+                                    )
+                                }
+                                SourceRow(option) { onPick(option) }
                             }
-                            Text(
-                                if (option.cached) "⚡ En caché: empieza al instante" else "No está en caché: puede tardar",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (option.cached) Green else Color(0xFFFFB020),
-                            )
                         }
                     }
                 }
@@ -388,6 +1006,53 @@ private fun SourcesPanel(request: StreamRequest, imdbId: String?, config: AppCon
         }
     }
 }
+
+@Composable
+private fun SourceRow(option: StreamOption, onClick: () -> Unit) {
+    val hover = rememberHover(true, onClick)
+    val fg = if (hover.hovered) Color.Black else Color.White
+    val sub = if (hover.hovered) Color.Black.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.55f)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (hover.hovered) Color.White else Color.White.copy(alpha = 0.06f))
+            .then(hover.modifier)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(26.dp)) {
+            if (option.cached) {
+                GlyphIcon(Glyph.Bolt, if (hover.hovered) AppColors.SuccessOnWhite else AppColors.Success, size = 18.dp)
+            }
+        }
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (option.quality.isNotEmpty()) {
+                    Badge(option.quality, fg)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(
+                    text = listOfNotNull(option.size.ifBlank { null }, if (option.spanish) "ES" else null).joinToString(" · "),
+                    color = fg,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = option.seeds?.let { "$it seeds · ${option.release}" } ?: option.release.ifBlank { option.name },
+                color = sub,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+// ───────────────────────── Ajustes ─────────────────────────
 
 @Composable
 fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
@@ -398,13 +1063,23 @@ fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
     var status by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp)) {
-        Column(Modifier.widthIn(max = 640.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("Ajustes", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
+                .background(AppColors.Surface, RoundedCornerShape(16.dp))
+                .padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text("AJUSTES", fontFamily = Assets.display, fontSize = 44.sp)
             Text(
                 "Las claves se guardan solo en este Mac, en tu carpeta de usuario.",
                 style = MaterialTheme.typography.bodySmall,
-                color = Color.Gray,
+                color = AppColors.Grey,
             )
 
             OutlinedTextField(
@@ -413,17 +1088,14 @@ fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
                 label = { Text("Clave de TMDB (API key)") },
                 supportingText = { Text("Se pide gratis en themoviedb.org/settings/api") },
                 singleLine = true,
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
+
             Text("Servicio debrid", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            listOf("realdebrid" to "Real-Debrid", "alldebrid" to "AllDebrid").forEach { (key, label) ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { service = key },
-                ) {
-                    RadioButton(selected = service == key, onClick = { service = key })
-                    Text(label)
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PillChip("Real-Debrid", selected = service == "realdebrid", onClick = { service = "realdebrid" })
+                PillChip("AllDebrid", selected = service == "alldebrid", onClick = { service = "alldebrid" })
             }
             OutlinedTextField(
                 value = debrid,
@@ -434,6 +1106,7 @@ fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
                 },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -463,11 +1136,9 @@ fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
                         }
                     }
                 }) { Text("Probar clave") }
-                Button(onClick = {
-                    onSave(AppConfig(tmdb.trim(), service, debrid.trim(), player))
-                }) { Text("Guardar") }
+                Button(onClick = { onSave(AppConfig(tmdb.trim(), service, debrid.trim(), player)) }) { Text("Guardar") }
             }
-            status?.let { Text(it) }
+            status?.let { Text(it, color = AppColors.Grey) }
         }
     }
 }
