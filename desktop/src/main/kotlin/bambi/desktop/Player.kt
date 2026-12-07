@@ -23,4 +23,10 @@ object ExternalPlayer {
             app
         }
     }
+
+    /** Abre un enlace (por ejemplo el tráiler en YouTube) con el navegador del Mac. */
+    fun openLink(url: String): Boolean = runCatching {
+        ProcessBuilder("open", url).redirectErrorStream(true).start()
+        true
+    }.getOrDefault(false)
 }

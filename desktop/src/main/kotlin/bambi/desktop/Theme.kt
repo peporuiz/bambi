@@ -68,7 +68,7 @@ object Assets {
     private fun bytes(name: String): ByteArray? =
         Thread.currentThread().contextClassLoader?.getResourceAsStream(name)?.use { it.readBytes() }
 
-    private fun bitmap(name: String): ImageBitmap? = runCatching {
+    fun bitmap(name: String): ImageBitmap? = runCatching {
         bytes(name)?.let { org.jetbrains.skia.Image.makeFromEncoded(it).toComposeImageBitmap() }
     }.getOrNull()
 
@@ -117,7 +117,7 @@ fun rememberHover(enabled: Boolean = true, onClick: (() -> Unit)? = null): Hover
 fun hoverScale(hovered: Boolean, target: Float): Float =
     animateFloatAsState(if (hovered) target else 1f, label = "hoverScale").value
 
-enum class Glyph { Play, List, Search, Bolt, Settings, Trending, Star, Close }
+enum class Glyph { Play, List, Search, Bolt, Settings, Trending, Star, Close, Plus, Check }
 
 /** Iconos dibujados a mano (así no hace falta ninguna librería de iconos). */
 @Composable
@@ -202,6 +202,19 @@ fun GlyphIcon(glyph: Glyph, tint: Color, modifier: Modifier = Modifier, size: Dp
                 path.close()
                 drawPath(path, tint)
             }
+            Glyph.Plus -> {
+                drawLine(tint, Offset(w * 0.5f, h * 0.15f), Offset(w * 0.5f, h * 0.85f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.15f, h * 0.5f), Offset(w * 0.85f, h * 0.5f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
+            }
+            Glyph.Check -> drawPath(
+                Path().apply {
+                    moveTo(w * 0.14f, h * 0.54f)
+                    lineTo(w * 0.4f, h * 0.78f)
+                    lineTo(w * 0.86f, h * 0.24f)
+                },
+                tint,
+                style = stroke,
+            )
             Glyph.Close -> {
                 drawLine(tint, Offset(w * 0.2f, h * 0.2f), Offset(w * 0.8f, h * 0.8f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
                 drawLine(tint, Offset(w * 0.8f, h * 0.2f), Offset(w * 0.2f, h * 0.8f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)

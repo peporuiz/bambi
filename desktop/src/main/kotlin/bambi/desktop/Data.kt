@@ -1,25 +1,35 @@
 package bambi.desktop
 
+import com.shieldstream.tv.model.AudioCodec
+import com.shieldstream.tv.model.HdrType
 import com.shieldstream.tv.model.Lang
+import com.shieldstream.tv.model.Quality
 import com.shieldstream.tv.network.api.RealDebridApi
 import com.shieldstream.tv.network.api.TmdbApi
 import com.shieldstream.tv.network.api.TorrentioApi
 import com.shieldstream.tv.network.dto.TmdbEpisodeDto
 import com.shieldstream.tv.network.dto.TmdbMovieDto
+import com.shieldstream.tv.network.dto.TmdbPaginated
+import com.shieldstream.tv.network.dto.TmdbPersonCrewCreditDto
 import com.shieldstream.tv.network.dto.TmdbSearchResultDto
 import com.shieldstream.tv.network.dto.TmdbTvDto
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
+import retrofit2.http.GET
+import retrofit2.http.Path
+import retrofit2.http.Query
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /** Un título (película o serie) tal y como se enseña en las listas. */
+@Serializable
 data class Poster(
     val id: Int,
     val isTv: Boolean,
@@ -34,6 +44,15 @@ data class Poster(
 
 data class PosterRow(val title: String, val items: List<Poster>)
 
+data class Person(
+    val id: Int,
+    val name: String,
+    val role: String?,
+    val photo: String?,
+    /** Dirección o creación (se enseña con etiqueta). */
+    val crew: Boolean = false,
+)
+
 data class Detail(
     val poster: Poster,
     val genres: String,
@@ -42,6 +61,21 @@ data class Detail(
     val seasons: List<Int>,
     /** Minutos: duración de la película o de un episodio medio. */
     val runtime: Int? = null,
+    val people: List<Person> = emptyList(),
+    val trailerKey: String? = null,
+    val collectionId: Int? = null,
+    val collectionName: String? = null,
+)
+
+data class PersonInfo(
+    val name: String,
+    val biography: String,
+    val photo: String?,
+    val department: String?,
+    val birthday: String?,
+    val place: String?,
+    val movies: List<Poster>,
+    val shows: List<Poster>,
 )
 
 /** Una fuente de vídeo ya lista para reproducir (enlace directo de Real-Debrid vía Torrentio). */
@@ -52,12 +86,26 @@ data class StreamOption(
     val cached: Boolean,
     /** Nombre de la versión (primera línea que da Torrentio). */
     val release: String = "",
-    /** 4K, 1080p, 720p… (vacío si no se sabe). */
-    val quality: String = "",
+    val quality: Quality = Quality.UNKNOWN,
+    val hdr: HdrType = HdrType.SDR,
+    val audio: List<AudioCodec> = emptyList(),
     val size: String = "",
+    val sizeGb: Double? = null,
     val seeds: Int? = null,
     val spanish: Boolean = false,
-)
+) {
+    val qualityLabel: String get() = if (quality == Quality.UNKNOWN) "" else quality.label
+}
+
+/** Endpoints de TMDB que la app de Android no usa. */
+interface TmdbExtraApi {
+    @GET("3/{type}/{id}/recommendations")
+    suspend fun recommendations(
+        @Path("type") type: String,
+        @Path("id") id: Int,
+        @Query("api_key") key: String,
+    ): TmdbPaginated<TmdbSearchResultDto>
+}
 
 object Net {
     val json = Json {
@@ -78,15 +126,22 @@ object Net {
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
             .build()
 
-    val tmdb: TmdbApi by lazy {
-        val withLanguage = client.newBuilder()
+    private val tmdbClient: OkHttpClient by lazy {
+        client.newBuilder()
             .addInterceptor { chain ->
                 val request = chain.request()
                 val url = request.url.newBuilder().addQueryParameter("language", Lang.current.tmdb).build()
                 chain.proceed(request.newBuilder().url(url).build())
             }
             .build()
-        retrofit("https://api.themoviedb.org/", withLanguage).create(TmdbApi::class.java)
+    }
+
+    val tmdb: TmdbApi by lazy {
+        retrofit("https://api.themoviedb.org/", tmdbClient).create(TmdbApi::class.java)
+    }
+
+    val tmdbExtra: TmdbExtraApi by lazy {
+        retrofit("https://api.themoviedb.org/", tmdbClient).create(TmdbExtraApi::class.java)
     }
 
     val torrentio: TorrentioApi by lazy {
@@ -99,6 +154,15 @@ object Net {
 }
 
 object Repo {
+
+    /** Ejecuta algo secundario (reparto, relacionadas…): si falla, devuelve null sin molestar al usuario. */
+    suspend fun <T> quiet(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
 
     private fun String?.yearOf(): String = this?.take(4).orEmpty()
 
@@ -183,20 +247,34 @@ object Repo {
         }
     }
 
-    /** Botones de categoría bajo la portada del Inicio. */
+    /** Botones de categoría bajo la portada del Inicio (los que se ven los elige el usuario en Ajustes). */
     data class CategorySpec(val id: String, val title: String)
 
     val categories = listOf(
         CategorySpec("acclaimed", "Aclamadas"),
         CategorySpec("classics", "Películas Clásicas"),
         CategorySpec("drama", "Dramas"),
+        CategorySpec("thrillers", "Suspense"),
+        CategorySpec("horror", "Terror"),
+        CategorySpec("crime", "Crimen"),
+        CategorySpec("mystery", "Misterio"),
         CategorySpec("spanish", "Cine Español"),
         CategorySpec("action", "Acción"),
+        CategorySpec("adventure", "Aventuras"),
         CategorySpec("comedy", "Comedia"),
+        CategorySpec("fantasy", "Fantasía"),
         CategorySpec("scifi", "Ciencia Ficción"),
+        CategorySpec("animation", "Animación"),
         CategorySpec("kids", "Infantil"),
+        CategorySpec("romance", "Romance"),
         CategorySpec("family", "Familia"),
+        CategorySpec("anime", "Anime"),
+        CategorySpec("korean", "Coreano"),
         CategorySpec("docs", "Documentales"),
+        CategorySpec("war", "Bélicas e Historia"),
+        CategorySpec("western", "Western"),
+        CategorySpec("music", "Música"),
+        CategorySpec("reality", "Reality"),
     )
 
     private fun <T> interleave(a: List<T>, b: List<T>): List<T> {
@@ -208,16 +286,23 @@ object Repo {
         return out
     }
 
+    private fun languageQuery(language: String, minVotes: Int) =
+        mapOf("with_original_language" to language, "sort_by" to "popularity.desc", "vote_count.gte" to minVotes.toString())
+
     suspend fun category(key: String, id: String): List<Poster> = coroutineScope {
         val api = Net.tmdb
-        suspend fun both(movie: Map<String, String>, tv: Map<String, String>?): List<Poster> = coroutineScope {
+        suspend fun both(movie: Map<String, String>?, tv: Map<String, String>?): List<Poster> = coroutineScope {
             val movies = async {
-                (1..2).flatMap { page -> api.discoverMovieQuery(key, movie + ("page" to page.toString())).results }
-                    .map { it.toPoster() }
+                if (movie == null) {
+                    emptyList<Poster>()
+                } else {
+                    (1..2).flatMap { page -> api.discoverMovieQuery(key, movie + ("page" to page.toString())).results }
+                        .map { it.toPoster() }
+                }
             }
             val shows = async {
                 if (tv == null) {
-                    emptyList()
+                    emptyList<Poster>()
                 } else {
                     (1..2).flatMap { page -> api.discoverTvQuery(key, tv + ("page" to page.toString())).results }
                         .map { it.toPoster() }
@@ -240,16 +325,30 @@ object Repo {
                 null,
             )
             "drama" -> both(genreQuery("18", 300), genreQuery("18", 100))
-            "spanish" -> both(
-                mapOf("with_original_language" to "es", "sort_by" to "popularity.desc", "vote_count.gte" to "200"),
-                mapOf("with_original_language" to "es", "sort_by" to "popularity.desc", "vote_count.gte" to "100"),
-            )
+            "thrillers" -> both(genreQuery("53", 300), null)
+            "horror" -> both(genreQuery("27", 300), null)
+            "crime" -> both(genreQuery("80", 300), genreQuery("80", 100))
+            "mystery" -> both(genreQuery("9648", 200), genreQuery("9648", 100))
+            "spanish" -> both(languageQuery("es", 200), languageQuery("es", 100))
             "action" -> both(genreQuery("28", 300), genreQuery("10759", 100))
+            "adventure" -> both(genreQuery("12", 300), genreQuery("10759", 100))
             "comedy" -> both(genreQuery("35", 300), genreQuery("35", 100))
+            "fantasy" -> both(genreQuery("14", 300), genreQuery("10765", 100))
             "scifi" -> both(genreQuery("878", 300), genreQuery("10765", 100))
+            "animation" -> both(genreQuery("16", 300), genreQuery("16", 100))
             "kids" -> both(genreQuery("16", 300), genreQuery("10762", 50))
+            "romance" -> both(genreQuery("10749", 300), null)
             "family" -> both(genreQuery("10751", 300), genreQuery("10751", 100))
+            "anime" -> both(
+                languageQuery("ja", 100) + ("with_genres" to "16"),
+                languageQuery("ja", 50) + ("with_genres" to "16"),
+            )
+            "korean" -> both(languageQuery("ko", 100), languageQuery("ko", 50))
             "docs" -> both(genreQuery("99", 50), genreQuery("99", 30))
+            "war" -> both(genreQuery("10752|36", 300), genreQuery("10768", 50))
+            "western" -> both(genreQuery("37", 100), genreQuery("37", 30))
+            "music" -> both(genreQuery("10402", 100), null)
+            "reality" -> both(null, genreQuery("10764", 30))
             else -> emptyList()
         }
     }
@@ -268,22 +367,113 @@ object Repo {
 
     fun genreName(poster: Poster): String? = poster.genreIds.firstNotNullOfOrNull { GENRES[it] }
 
+    private fun profileUrl(path: String?): String? = path?.let { "https://image.tmdb.org/t/p/w185$it" }
+
+    private fun trailerOf(videos: List<com.shieldstream.tv.network.dto.TmdbVideoDto>?): String? {
+        val youtube = videos.orEmpty().filter { it.site.equals("YouTube", true) }
+        return (
+            youtube.firstOrNull { it.type == "Trailer" && it.official }
+                ?: youtube.firstOrNull { it.type == "Trailer" }
+                ?: youtube.firstOrNull { it.type == "Teaser" }
+            )?.key?.takeIf { it.isNotBlank() }
+    }
+
     suspend fun detail(base: Poster, key: String): Detail {
         if (!base.isTv) {
-            val d = Net.tmdb.movieDetails(base.id, key)
+            val d = Net.tmdb.movieDetails(base.id, key, append = "credits,videos")
             val poster = base.copy(
                 overview = d.overview.ifBlank { base.overview },
                 backdrop = d.backdrop_path ?: base.backdrop,
             )
-            return Detail(poster, d.genres.joinToString(" · ") { it.name }, d.tagline, d.imdb_id, emptyList(), d.runtime?.takeIf { it > 0 })
+            val directors = d.credits?.crew.orEmpty().filter { it.job == "Director" }.distinctBy { it.id }
+                .map { Person(it.id, it.name, "Dirección", profileUrl(it.profile_path), crew = true) }
+            val cast = d.credits?.cast.orEmpty().sortedBy { it.order }.take(24)
+                .map { Person(it.id, it.name, it.character, profileUrl(it.profile_path)) }
+            return Detail(
+                poster = poster,
+                genres = d.genres.joinToString(" · ") { it.name },
+                tagline = d.tagline,
+                imdbId = d.imdb_id,
+                seasons = emptyList(),
+                runtime = d.runtime?.takeIf { it > 0 },
+                people = (directors + cast).distinctBy { it.id },
+                trailerKey = trailerOf(d.videos?.results),
+                collectionId = d.belongs_to_collection?.id,
+                collectionName = d.belongs_to_collection?.name,
+            )
         }
-        val d = Net.tmdb.tvDetails(base.id, key)
+        val d = Net.tmdb.tvDetails(base.id, key, append = "external_ids,credits,videos")
         val poster = base.copy(
             overview = d.overview.ifBlank { base.overview },
             backdrop = d.backdrop_path ?: base.backdrop,
         )
         val seasons = d.seasons.map { it.season_number }.filter { it > 0 }
-        return Detail(poster, d.genres.joinToString(" · ") { it.name }, d.tagline, d.external_ids?.imdb_id, seasons, d.episode_run_time.firstOrNull()?.takeIf { it > 0 })
+        val creators = d.created_by.distinctBy { it.id }
+            .map { Person(it.id, it.name, "Creación", profileUrl(it.profile_path), crew = true) }
+        val cast = d.credits?.cast.orEmpty().sortedBy { it.order }.take(24)
+            .map { Person(it.id, it.name, it.character, profileUrl(it.profile_path)) }
+        return Detail(
+            poster = poster,
+            genres = d.genres.joinToString(" · ") { it.name },
+            tagline = d.tagline,
+            imdbId = d.external_ids?.imdb_id,
+            seasons = seasons,
+            runtime = d.episode_run_time.firstOrNull()?.takeIf { it > 0 },
+            people = (creators + cast).distinctBy { it.id },
+            trailerKey = trailerOf(d.videos?.results),
+        )
+    }
+
+    private fun TmdbSearchResultDto.toPosterAs(tv: Boolean): Poster =
+        if (tv) {
+            Poster(id, true, name ?: title.orEmpty(), poster_path, backdrop_path, first_air_date.yearOf(), vote_average, overview, genre_ids)
+        } else {
+            Poster(id, false, title ?: name.orEmpty(), poster_path, backdrop_path, release_date.yearOf(), vote_average, overview, genre_ids)
+        }
+
+    private fun TmdbPersonCrewCreditDto.toPoster(): Poster? = when (media_type) {
+        "movie" -> Poster(id, false, title.orEmpty(), poster_path, backdrop_path, release_date.yearOf(), vote_average, overview, genre_ids)
+        "tv" -> Poster(id, true, name.orEmpty(), poster_path, backdrop_path, first_air_date.yearOf(), vote_average, overview, genre_ids)
+        else -> null
+    }
+
+    /** "Más como esto": recomendaciones de TMDB para el título. */
+    suspend fun related(base: Poster, key: String): List<Poster> =
+        Net.tmdbExtra.recommendations(if (base.isTv) "tv" else "movie", base.id, key).results
+            .filter { it.poster_path != null }
+            .map { it.toPosterAs(base.isTv) }
+            .take(20)
+
+    /** Las películas de una saga, por orden de estreno. */
+    suspend fun collection(id: Int, key: String): List<Poster> =
+        Net.tmdb.collection(id, key).parts.map { it.toPosterAs(false) }.sortedBy { it.year }
+
+    suspend fun person(id: Int, key: String): PersonInfo {
+        val p = Net.tmdb.person(id, key)
+        val credits = p.combined_credits
+        val noise = setOf(10763, 10767) // noticias y programas de charla
+        val fromCast = credits?.cast.orEmpty()
+            .filter { it.genre_ids.none { g -> g in noise } }
+            .mapNotNull { dto -> dto.toPoster()?.let { it to dto.popularity } }
+        val fromCrew = credits?.crew.orEmpty()
+            .filter { it.job == "Director" }
+            .mapNotNull { dto -> dto.toPoster()?.let { it to dto.popularity } }
+        val all = (fromCast + fromCrew)
+            .filter { it.first.poster != null }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinctBy { it.isTv to it.id }
+            .take(60)
+        return PersonInfo(
+            name = p.name,
+            biography = p.biography,
+            photo = profileUrl(p.profile_path),
+            department = p.known_for_department,
+            birthday = p.birthday,
+            place = p.place_of_birth,
+            movies = all.filter { !it.isTv },
+            shows = all.filter { it.isTv },
+        )
     }
 
     suspend fun episodes(tvId: Int, season: Int, key: String): List<TmdbEpisodeDto> =
@@ -296,7 +486,7 @@ object Repo {
     suspend fun streams(imdbId: String, season: Int?, episode: Int?, debridService: String, debridToken: String): List<StreamOption> {
         val type = if (season != null && episode != null) "series" else "movie"
         val id = if (type == "series") "$imdbId:$season:$episode" else imdbId
-        val service = if (debridService == "alldebrid") "alldebrid" else "realdebrid"
+        val service = Debrid.of(debridService).id
         val config = service + "=" + URLEncoder.encode(debridToken, "UTF-8")
         val response = Net.torrentio.streamsWithConfig(config, type, id)
         return response.streams
@@ -306,69 +496,94 @@ object Repo {
 
     private val SIZE_REGEX = Regex("(\\d+(?:[.,]\\d+)?)\\s*(GB|MB)", RegexOption.IGNORE_CASE)
     private val SEEDS_REGEX = Regex("\\uD83D\\uDC64\\s*(\\d+)")
-    private val QUALITY_REGEX = Regex("(2160p|4k|1080p|720p|480p)", RegexOption.IGNORE_CASE)
     private val SPANISH_REGEX = Regex("\\uD83C\\uDDEA\\uD83C\\uDDF8|castellano|espa(ñ|n)ol|spanish|\\bspa\\b|\\blatino\\b", RegexOption.IGNORE_CASE)
 
     private fun parseStream(name: String, title: String, url: String): StreamOption {
-        val quality = QUALITY_REGEX.find(name + " " + title)?.value?.lowercase().orEmpty().let {
-            when (it) {
-                "2160p", "4k" -> "4K"
-                "" -> ""
-                else -> it
-            }
+        val text = "$name $title"
+        val sizeMatch = SIZE_REGEX.find(title)
+        val sizeGb = sizeMatch?.let { m ->
+            val value = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: 0.0
+            if (m.groupValues[2].equals("MB", ignoreCase = true)) value / 1024.0 else value
         }
-        val size = SIZE_REGEX.find(title)?.let { it.groupValues[1].replace(',', '.') + " " + it.groupValues[2].uppercase() }.orEmpty()
         return StreamOption(
             name = name.replace("\n", " · "),
             detail = title.replace("\n", "  "),
             url = url,
             cached = CACHED_TAG.containsMatchIn(name),
             release = title.lineSequence().firstOrNull().orEmpty(),
-            quality = quality,
-            size = size,
+            quality = Quality.fromName(text),
+            hdr = HdrType.fromName(text),
+            audio = AudioCodec.parse(title).toList(),
+            size = sizeMatch?.let { it.groupValues[1].replace(',', '.') + " " + it.groupValues[2].uppercase() }.orEmpty(),
+            sizeGb = sizeGb,
             seeds = SEEDS_REGEX.find(title)?.groupValues?.get(1)?.toIntOrNull(),
             spanish = SPANISH_REGEX.containsMatchIn(title),
         )
     }
 
-    private fun qualityRank(q: String): Int = when (q) {
-        "4K" -> 4
-        "1080p" -> 3
-        "720p" -> 2
-        "" -> 0
-        else -> 1
-    }
+    private fun isExcluded(o: StreamOption, cfg: AppConfig): Boolean =
+        o.quality.name in cfg.excludedQualities ||
+            o.hdr.name in cfg.excludedHdr ||
+            o.audio.any { it.name in cfg.excludedAudio } ||
+            (cfg.maxSizeGb > 0 && (o.sizeGb ?: 0.0) > cfg.maxSizeGb)
 
-    /** Orden de la lista y de "Reproducir": en caché primero, luego castellano, calidad y semillas. */
-    fun sortSources(list: List<StreamOption>, spanishOnly: Boolean): List<StreamOption> =
-        list.filter { !spanishOnly || it.spanish }
+    /**
+     * Orden de la lista y de "Reproducir", según los ajustes: en caché primero, castellano (si se pide), calidad
+     * preferida y semillas. [showAll] se salta las exclusiones.
+     */
+    fun sortSources(
+        list: List<StreamOption>,
+        cfg: AppConfig,
+        spanishOnly: Boolean = cfg.spanishOnly,
+        showAll: Boolean = false,
+    ): List<StreamOption> {
+        val preferred = when (cfg.preferredQuality) {
+            "4k" -> Quality.UHD_2160
+            "1080p" -> Quality.FHD_1080
+            "720p" -> Quality.HD_720
+            else -> null
+        }
+        fun score(q: Quality): Int = when {
+            preferred == null -> q.rank
+            q.rank == preferred.rank -> 100
+            q.rank < preferred.rank -> q.rank
+            else -> -q.rank
+        }
+        return list
+            .filter { !spanishOnly || it.spanish }
+            .filter { !cfg.onlyCached || it.cached }
+            .filter { showAll || !isExcluded(it, cfg) }
             .sortedWith(
                 compareByDescending<StreamOption> { it.cached }
-                    .thenByDescending { it.spanish }
-                    .thenByDescending { qualityRank(it.quality) }
+                    .thenByDescending { cfg.spanishFirst && it.spanish }
+                    .thenByDescending { score(it.quality) }
                     .thenByDescending { it.seeds ?: 0 },
             )
+    }
 
     private val CACHED_TAG = Regex("\\[\\w+\\+\\]")
 
     /** Comprueba el token del servicio elegido y devuelve un mensaje para mostrar. */
     suspend fun testDebrid(service: String, token: String): String {
-        if (service == "alldebrid") {
-            val request = okhttp3.Request.Builder()
-                .url("https://api.alldebrid.com/v4/user?agent=bambi")
-                .header("Authorization", "Bearer $token")
-                .build()
-            val body = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                Net.client.newCall(request).execute().use { it.body?.string().orEmpty() }
+        if (token.isBlank()) return "Escribe primero la clave."
+        return when (Debrid.of(service)) {
+            Debrid.ALL_DEBRID -> {
+                val request = okhttp3.Request.Builder()
+                    .url("https://api.alldebrid.com/v4/user?agent=bambi")
+                    .header("Authorization", "Bearer $token")
+                    .build()
+                val body = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    Net.client.newCall(request).execute().use { it.body?.string().orEmpty() }
+                }
+                if (body.contains("\"status\":\"success\"") || body.contains("\"status\": \"success\"")) {
+                    "AllDebrid correcto"
+                } else {
+                    "AllDebrid: la clave no es válida"
+                }
             }
-            return if (body.contains("\"status\":\"success\"") || body.contains("\"status\": \"success\"")) {
-                "AllDebrid correcto"
-            } else {
-                "AllDebrid: la clave no es válida"
-            }
+            Debrid.REAL_DEBRID -> "Real-Debrid correcto: ${Net.realDebrid.user("Bearer $token").username}"
+            else -> "Este servicio no se puede comprobar desde aquí; la clave se usará al buscar fuentes."
         }
-        val user = Net.realDebrid.user("Bearer $token")
-        return "Real-Debrid correcto: ${user.username}"
     }
 
     /** Texto legible para errores de red o de claves. */

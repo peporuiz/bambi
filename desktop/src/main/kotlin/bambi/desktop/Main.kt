@@ -18,7 +18,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -36,6 +38,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 sealed interface Screen {
     data object Home : Screen
@@ -43,8 +47,10 @@ sealed interface Screen {
     data object Series : Screen
     data object Search : Screen
     data object Settings : Screen
+    data object MyList : Screen
     data class Category(val spec: Repo.CategorySpec) : Screen
     data class Detail(val poster: Poster) : Screen
+    data class PersonPage(val person: Person) : Screen
 }
 
 /** Todo lo que la ventana recuerda: ajustes, pantalla actual (con historial) y datos ya cargados. */
@@ -56,6 +62,7 @@ class AppState {
     val series = SectionCache()
     val search = SearchCache()
     val hub = BackHub()
+    val library = Library()
 
     init {
         stack.add(if (config.tmdbKey.isBlank()) Screen.Settings else Screen.Home)
@@ -84,10 +91,12 @@ class AppState {
         home.rows.orEmpty().flatMap { it.items }.randomOrNull()?.let { push(Screen.Detail(it)) }
     }
 
-    fun save(newConfig: AppConfig) {
+    /** Guarda los ajustes al momento. Al poner por primera vez la clave de TMDB se pasa al Inicio. */
+    fun update(newConfig: AppConfig) {
+        val firstKey = config.tmdbKey.isBlank() && newConfig.tmdbKey.isNotBlank()
         config = newConfig
         ConfigStore.save(newConfig)
-        go(Screen.Home)
+        if (firstKey) go(Screen.Home)
     }
 }
 
@@ -99,7 +108,14 @@ fun main() = application {
         state = rememberWindowState(width = 1280.dp, height = 820.dp),
         icon = Assets.logo?.let { BitmapPainter(it) },
         onPreviewKeyEvent = { event ->
-            event.type == KeyEventType.KeyDown && event.key == Key.Escape && state.back()
+            val skip = IntroGate.skip
+            if (skip != null) {
+                // Con la animación de entrada en marcha, cualquier tecla la salta.
+                if (event.type == KeyEventType.KeyDown) skip()
+                true
+            } else {
+                event.type == KeyEventType.KeyDown && event.key == Key.Escape && state.back()
+            }
         },
     ) {
         BambiApp(state)
@@ -109,11 +125,47 @@ fun main() = application {
 @Composable
 fun BambiApp(state: AppState) {
     BambiTheme {
+        // La app se compone desde el principio, debajo de la animación de entrada, para que ya esté cargando.
+        var introDone by remember { mutableStateOf(!state.config.intro) }
+        var reveal by remember { mutableFloatStateOf(if (introDone) 1f else 0f) }
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        if (!introDone) {
+                            val s = IntroReveal.scale(reveal)
+                            scaleX = s
+                            scaleY = s
+                            translationY = IntroReveal.appOffset(reveal) * size.height
+                        }
+                    },
+            ) {
+                AppContent(state)
+            }
+            if (!introDone) {
+                IntroScreen(
+                    awaitReady = { timeoutMs ->
+                        withTimeoutOrNull(timeoutMs) {
+                            snapshotFlow { state.config.tmdbKey.isBlank() || state.home.rows != null }.first { it }
+                        } != null
+                    },
+                    onReveal = { reveal = it },
+                    onFinished = { introDone = true },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppContent(state: AppState) {
+    run {
         Surface(Modifier.fillMaxSize(), color = AppColors.Background) {
             val top = state.stack.last()
             val base = state.stack.first()
             Column(Modifier.fillMaxSize()) {
-                if (top !is Screen.Detail) {
+                if (top !is Screen.Detail && top !is Screen.PersonPage) {
                     TopBar(
                         selected = base,
                         onSelect = { state.go(it) },
@@ -123,27 +175,42 @@ fun BambiApp(state: AppState) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when (top) {
                         Screen.Home -> SectionScreen(
-                            Repo.Section.HOME, state.config, state.home,
+                            Repo.Section.HOME, state.config, state.home, state.library,
                             onOpen = { state.push(Screen.Detail(it)) },
                             onCategory = { state.push(Screen.Category(it)) },
                             onSurprise = { state.surprise() },
                         )
                         Screen.Movies -> SectionScreen(
-                            Repo.Section.MOVIES, state.config, state.movies,
+                            Repo.Section.MOVIES, state.config, state.movies, state.library,
                             onOpen = { state.push(Screen.Detail(it)) },
                             onCategory = {},
                             onSurprise = {},
                         )
                         Screen.Series -> SectionScreen(
-                            Repo.Section.SERIES, state.config, state.series,
+                            Repo.Section.SERIES, state.config, state.series, state.library,
                             onOpen = { state.push(Screen.Detail(it)) },
                             onCategory = {},
                             onSurprise = {},
                         )
                         Screen.Search -> SearchScreen(state.config, state.search) { state.push(Screen.Detail(it)) }
-                        Screen.Settings -> SettingsScreen(state.config) { state.save(it) }
+                        Screen.Settings -> SettingsScreen(state.config) { state.update(it) }
+                        Screen.MyList -> MyListScreen(state.library) { state.push(Screen.Detail(it)) }
                         is Screen.Category -> CategoryScreen(top.spec, state.config) { state.push(Screen.Detail(it)) }
-                        is Screen.Detail -> DetailScreen(top.poster, state.config, state.hub) { state.back() }
+                        is Screen.Detail -> DetailScreen(
+                            base = top.poster,
+                            config = state.config,
+                            hub = state.hub,
+                            library = state.library,
+                            onOpenTitle = { state.push(Screen.Detail(it)) },
+                            onOpenPerson = { state.push(Screen.PersonPage(it)) },
+                            onBack = { state.back() },
+                        )
+                        is Screen.PersonPage -> PersonScreen(
+                            person = top.person,
+                            config = state.config,
+                            onOpen = { state.push(Screen.Detail(it)) },
+                            onBack = { state.back() },
+                        )
                     }
                 }
             }
@@ -174,6 +241,7 @@ private fun TopBar(selected: Screen, onSelect: (Screen) -> Unit, onBack: (() -> 
             TopBarItem("Inicio", null, selected == Screen.Home) { onSelect(Screen.Home) }
             TopBarItem("Series", null, selected == Screen.Series) { onSelect(Screen.Series) }
             TopBarItem("Películas", null, selected == Screen.Movies) { onSelect(Screen.Movies) }
+            TopBarItem("Mi lista", null, selected == Screen.MyList) { onSelect(Screen.MyList) }
         }
         Row(
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 32.dp),

@@ -68,6 +68,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.shieldstream.tv.model.HdrType
 import com.shieldstream.tv.network.dto.TmdbEpisodeDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -75,7 +76,7 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private val EsLocale: Locale = Locale.forLanguageTag("es-ES")
+val EsLocale: Locale = Locale.forLanguageTag("es-ES")
 
 private fun oneDecimal(value: Double): String = String.format(EsLocale, "%.1f", value)
 
@@ -177,10 +178,10 @@ private fun PosterRowView(row: PosterRow, onOpen: (Poster) -> Unit) {
 // ───────────────────────── Portada del Inicio ─────────────────────────
 
 @Composable
-private fun FeaturedCarousel(items: List<Poster>, onOpen: (Poster) -> Unit) {
+private fun FeaturedCarousel(items: List<Poster>, auto: Boolean, onOpen: (Poster) -> Unit) {
     var index by remember(items) { mutableIntStateOf(0) }
-    LaunchedEffect(index, items) {
-        if (items.size > 1) {
+    LaunchedEffect(index, items, auto) {
+        if (auto && items.size > 1) {
             delay(10_000)
             index = (index + 1) % items.size
         }
@@ -352,13 +353,14 @@ private fun CategoryChip(label: String, icon: Glyph?, onClick: () -> Unit) {
 }
 
 @Composable
-private fun CategoryChips(onCategory: (Repo.CategorySpec) -> Unit, onSurprise: () -> Unit) {
+private fun CategoryChips(ids: List<String>, onCategory: (Repo.CategorySpec) -> Unit, onSurprise: () -> Unit) {
+    val visible = remember(ids) { ids.mapNotNull { id -> Repo.categories.firstOrNull { it.id == id } } }
     LazyRow(
         contentPadding = PaddingValues(horizontal = 28.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item { CategoryChip("Sorpréndeme", Glyph.Bolt, onSurprise) }
-        items(Repo.categories) { spec -> CategoryChip(spec.title, null) { onCategory(spec) } }
+        items(visible) { spec -> CategoryChip(spec.title, null) { onCategory(spec) } }
     }
 }
 
@@ -369,6 +371,7 @@ fun SectionScreen(
     section: Repo.Section,
     config: AppConfig,
     cache: SectionCache,
+    library: Library,
     onOpen: (Poster) -> Unit,
     onCategory: (Repo.CategorySpec) -> Unit,
     onSurprise: () -> Unit,
@@ -401,12 +404,20 @@ fun SectionScreen(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 48.dp),
             ) {
                 if (featured.isNotEmpty()) {
-                    item { FeaturedCarousel(featured, onOpen) }
+                    item { FeaturedCarousel(featured, config.featuredRotation, onOpen) }
                 }
                 if (section == Repo.Section.HOME) {
-                    item { CategoryChips(onCategory, onSurprise) }
+                    item { CategoryChips(config.homeCategories, onCategory, onSurprise) }
                 }
-                items(rows) { row -> PosterRowView(row, onOpen) }
+                val mine = if (section == Repo.Section.HOME) {
+                    listOfNotNull(
+                        library.data.recent.takeIf { it.isNotEmpty() }?.let { PosterRow("Seguir viendo", it) },
+                        library.data.myList.takeIf { it.isNotEmpty() }?.let { PosterRow("Mi lista", it) },
+                    )
+                } else {
+                    emptyList()
+                }
+                items(mine + rows) { row -> PosterRowView(row, onOpen) }
             }
         }
     }
@@ -529,7 +540,15 @@ private fun upcomingDate(airDate: String?): String? {
 }
 
 @Composable
-fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Unit) {
+fun DetailScreen(
+    base: Poster,
+    config: AppConfig,
+    hub: BackHub,
+    library: Library,
+    onOpenTitle: (Poster) -> Unit,
+    onOpenPerson: (Person) -> Unit,
+    onBack: () -> Unit,
+) {
     var detail by remember(base) { mutableStateOf<Detail?>(null) }
     var error by remember(base) { mutableStateOf<String?>(null) }
     var season by remember(base) { mutableIntStateOf(1) }
@@ -543,7 +562,17 @@ fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Un
     var sourcesError by remember(base) { mutableStateOf<String?>(null) }
     var panelReq by remember(base) { mutableStateOf<Req?>(null) }
     val loaded = remember(base) { mutableStateMapOf<Req, List<StreamOption>>() }
+    var related by remember(base) { mutableStateOf<List<Poster>>(emptyList()) }
+    var saga by remember(base) { mutableStateOf<List<Poster>>(emptyList()) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(base) {
+        related = Repo.quiet { Repo.related(base, config.tmdbKey) }.orEmpty()
+    }
+    val collectionId = detail?.collectionId
+    LaunchedEffect(collectionId) {
+        saga = if (collectionId == null) emptyList() else Repo.quiet { Repo.collection(collectionId, config.tmdbKey) }.orEmpty()
+    }
 
     LaunchedEffect(base) {
         try {
@@ -626,8 +655,13 @@ fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Un
         message = null
         panelReq = req
         fetch(req) { list ->
-            val best = Repo.sortSources(list, false).firstOrNull()
-            if (best == null) message = "No hay fuentes para este título." else playOption(best)
+            val best = Repo.sortSources(list, config).firstOrNull()
+            if (best == null) {
+                message = if (list.isNotEmpty()) "Tus exclusiones de Ajustes ocultan todas las fuentes." else "No hay fuentes para este título."
+            } else {
+                library.played(base)
+                playOption(best)
+            }
         }
     }
 
@@ -734,6 +768,26 @@ fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Un
                             onClick = { activeReq?.let { openSources(it) } },
                         )
                     }
+                    Spacer(Modifier.height(10.dp))
+                    val inList = library.contains(base)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        BambiButton(
+                            text = if (inList) "En mi lista" else "Mi lista",
+                            icon = if (inList) Glyph.Check else Glyph.Plus,
+                            onClick = { library.toggle(base) },
+                        )
+                        val trailer = d?.trailerKey
+                        if (trailer != null) {
+                            BambiButton(
+                                text = "Tráiler",
+                                icon = Glyph.Play,
+                                onClick = {
+                                    val ok = ExternalPlayer.openLink("https://www.youtube.com/watch?v=$trailer")
+                                    message = if (ok) "Tráiler abierto en el navegador" else "No se pudo abrir el tráiler."
+                                },
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
                     SourcesStatus(
                         message = message,
@@ -756,9 +810,25 @@ fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Un
                     playing = playing,
                     onEpisode = { episode ->
                         selected = episode
-                        playBest(Req(season, episode.episode_number))
+                        if (config.autoPlayEpisode) playBest(Req(season, episode.episode_number))
                     },
                 )
+            }
+
+            if (d != null) {
+                if (saga.size > 1) {
+                    Spacer(Modifier.height(28.dp))
+                    TitleStrip(d.collectionName ?: "Colección", saga, highlight = base, onOpen = onOpenTitle)
+                }
+                val cast = d.people
+                if (cast.isNotEmpty()) {
+                    Spacer(Modifier.height(28.dp))
+                    PeopleStrip("Reparto", cast, onOpenPerson)
+                }
+            }
+            if (related.isNotEmpty()) {
+                Spacer(Modifier.height(28.dp))
+                TitleStrip(if (poster.isTv) "Series relacionadas" else "Películas relacionadas", related, highlight = null, onOpen = onOpenTitle)
             }
         }
 
@@ -771,6 +841,7 @@ fun DetailScreen(base: Poster, config: AppConfig, hub: BackHub, onBack: () -> Un
         if (panelOpen) {
             val req = panelReq
             SourcesPanel(
+                config = config,
                 list = req?.let { loaded[it] },
                 busy = busy,
                 error = sourcesError,
@@ -925,6 +996,7 @@ private fun EpisodeCard(episode: TmdbEpisodeDto, selected: Boolean, loading: Boo
 
 @Composable
 private fun SourcesPanel(
+    config: AppConfig,
     list: List<StreamOption>?,
     busy: Boolean,
     error: String?,
@@ -932,9 +1004,15 @@ private fun SourcesPanel(
     onPick: (StreamOption) -> Unit,
     onClose: () -> Unit,
 ) {
-    var spanishOnly by remember { mutableStateOf(false) }
-    val sorted = list?.let { Repo.sortSources(it, spanishOnly) }
-    val autoPick = list?.let { Repo.sortSources(it, false).firstOrNull() }
+    var spanishOnly by remember { mutableStateOf(config.spanishOnly) }
+    var showAll by remember { mutableStateOf(false) }
+    val sorted = list?.let { Repo.sortSources(it, config, spanishOnly, showAll) }
+    val autoPick = list?.let { Repo.sortSources(it, config).firstOrNull() }
+    val hidden = if (list != null && sorted != null && !showAll) {
+        Repo.sortSources(list, config, spanishOnly, showAll = true).size - sorted.size
+    } else {
+        0
+    }
     Box(
         Modifier
             .fillMaxSize()
@@ -960,6 +1038,18 @@ private fun SourcesPanel(
                 PillChip("Solo castellano", selected = spanishOnly, onClick = { spanishOnly = !spanishOnly })
                 Spacer(Modifier.width(8.dp))
                 PillChip("Cerrar", selected = false, onClick = onClose)
+            }
+            if (hidden > 0 || showAll) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (showAll) "Mostrando también las fuentes excluidas en Ajustes" else "$hidden fuentes ocultas por tus exclusiones",
+                        color = AppColors.Grey,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    PillChip(if (showAll) "Aplicar exclusiones" else "Ver todas", selected = showAll, onClick = { showAll = !showAll })
+                }
             }
             if (subtitle != null) {
                 Text(subtitle, color = AppColors.Grey, style = MaterialTheme.typography.bodyMedium)
@@ -1028,14 +1118,28 @@ private fun SourceRow(option: StreamOption, onClick: () -> Unit) {
         }
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (option.quality.isNotEmpty()) {
-                    Badge(option.quality, fg)
+                if (option.qualityLabel.isNotEmpty()) {
+                    Badge(option.qualityLabel, fg)
+                    Spacer(Modifier.width(8.dp))
+                }
+                if (option.hdr != HdrType.SDR) {
+                    Badge(option.hdr.label, if (hover.hovered) Color(0xFF8A6A00) else AppColors.Gold)
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(
                     text = listOfNotNull(option.size.ifBlank { null }, if (option.spanish) "ES" else null).joinToString(" · "),
                     color = fg,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (option.audio.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = option.audio.joinToString(" · ") { it.label },
+                    color = sub,
+                    style = MaterialTheme.typography.labelMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1048,97 +1152,6 @@ private fun SourceRow(option: StreamOption, onClick: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-    }
-}
-
-// ───────────────────────── Ajustes ─────────────────────────
-
-@Composable
-fun SettingsScreen(config: AppConfig, onSave: (AppConfig) -> Unit) {
-    var tmdb by remember { mutableStateOf(config.tmdbKey) }
-    var debrid by remember { mutableStateOf(config.debridToken) }
-    var service by remember { mutableStateOf(config.debridService) }
-    var player by remember { mutableStateOf(config.player) }
-    var status by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Column(
-            Modifier
-                .widthIn(max = 680.dp)
-                .fillMaxWidth()
-                .background(AppColors.Surface, RoundedCornerShape(16.dp))
-                .padding(28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Text("AJUSTES", fontFamily = Assets.display, fontSize = 44.sp)
-            Text(
-                "Las claves se guardan solo en este Mac, en tu carpeta de usuario.",
-                style = MaterialTheme.typography.bodySmall,
-                color = AppColors.Grey,
-            )
-
-            OutlinedTextField(
-                value = tmdb,
-                onValueChange = { tmdb = it },
-                label = { Text("Clave de TMDB (API key)") },
-                supportingText = { Text("Se pide gratis en themoviedb.org/settings/api") },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Text("Servicio debrid", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PillChip("Real-Debrid", selected = service == "realdebrid", onClick = { service = "realdebrid" })
-                PillChip("AllDebrid", selected = service == "alldebrid", onClick = { service = "alldebrid" })
-            }
-            OutlinedTextField(
-                value = debrid,
-                onValueChange = { debrid = it },
-                label = { Text(if (service == "alldebrid") "Clave API de AllDebrid" else "Token de Real-Debrid") },
-                supportingText = {
-                    Text(if (service == "alldebrid") "La creas en alldebrid.com/apikeys" else "Lo encuentras en real-debrid.com/apitoken")
-                },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            Text("Reproductor de vídeo", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            listOf(
-                "auto" to "Automático (IINA si está instalado; si no, VLC)",
-                "iina" to "IINA",
-                "vlc" to "VLC",
-            ).forEach { (key, label) ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable { player = key },
-                ) {
-                    RadioButton(selected = player == key, onClick = { player = key })
-                    Text(label)
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(onClick = {
-                    scope.launch {
-                        status = "Comprobando…"
-                        status = try {
-                            Repo.testDebrid(service, debrid.trim())
-                        } catch (e: Exception) {
-                            Repo.explain(e)
-                        }
-                    }
-                }) { Text("Probar clave") }
-                Button(onClick = { onSave(AppConfig(tmdb.trim(), service, debrid.trim(), player)) }) { Text("Guardar") }
-            }
-            status?.let { Text(it, color = AppColors.Grey) }
         }
     }
 }
