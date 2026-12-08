@@ -13,8 +13,11 @@ expect fun openExternal(url: String): Boolean
 /** ¿Hay alguna app instalada que sepa abrir este tipo de enlace (por ejemplo `infuse://`)? */
 expect fun canOpen(url: String): Boolean
 
-/** Reproduce [url] con el reproductor de Apple dentro de la app (pantalla completa). Solo MP4/M4V/MOV/HLS. */
-expect fun playEmbedded(url: String): Boolean
+/** ¿Puede la app reproducir [url] dentro de sí misma? (con VLC integrado, casi todo; si no, solo MP4/HLS) */
+expect fun canPlayEmbedded(url: String): Boolean
+
+/** Reproduce [url] dentro de la app, a pantalla completa. [title] es el nombre que se ve arriba. */
+expect fun playEmbedded(url: String, title: String): Boolean
 
 /** Copia un texto al portapapeles. */
 expect fun copyToClipboard(text: String)
@@ -57,7 +60,7 @@ fun encodeUrl(value: String): String = buildString {
     }
 }
 
-/** Reproducción: el reproductor integrado de Apple (MP4, M4V, MOV y HLS) o, para MKV y demás, Infuse o VLC. */
+/** Reproducción: el reproductor integrado de la app (VLC) y, si no estuviera, Infuse o VLC como apps externas. */
 object ExternalPlayer {
     private const val INFUSE = "infuse://"
     private const val VLC = "vlc-x-callback://"
@@ -65,22 +68,18 @@ object ExternalPlayer {
     private fun infuseUrl(url: String) = "infuse://x-callback-url/play?url=" + encodeUrl(url)
     private fun vlcUrl(url: String) = "vlc-x-callback://x-callback-url/stream?url=" + encodeUrl(url)
 
-    /** ¿El reproductor de Apple sabe abrir este enlace? Se mira la extensión del archivo. */
+    /** ¿El reproductor de Apple (sin VLC) sabe abrir este enlace? Se mira la extensión del archivo. */
     fun isNativeFormat(url: String): Boolean {
         val path = url.substringBefore('?').substringBefore('#').lowercase()
         return listOf(".mp4", ".m4v", ".mov", ".m3u8").any { path.endsWith(it) }
     }
 
     /** Reproduce [url] según la preferencia (auto, embedded, infuse o vlc) y devuelve un mensaje para el usuario. */
-    fun open(url: String, preference: String): String {
-        val native = isNativeFormat(url)
-        if (preference == "embedded" || (preference == "auto" && native)) {
-            if (native && playEmbedded(url)) return "Reproduciendo…"
-            if (!native) {
-                val result = openExternalPlayer(url, "auto")
-                return "Este vídeo no es MP4 (el reproductor integrado no abre MKV). $result"
-            }
-            return "No se pudo abrir el reproductor integrado."
+    fun open(url: String, preference: String, title: String = ""): String {
+        val embedded = canPlayEmbedded(url)
+        if (preference == "embedded" || (preference == "auto" && embedded)) {
+            if (embedded && playEmbedded(url, title)) return "Reproduciendo…"
+            return "El reproductor integrado no puede abrir este vídeo. " + openExternalPlayer(url, "auto")
         }
         return openExternalPlayer(url, preference)
     }

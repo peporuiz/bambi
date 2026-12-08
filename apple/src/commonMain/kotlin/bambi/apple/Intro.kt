@@ -9,6 +9,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -131,8 +132,14 @@ private class IntroImages(
     val pops: List<ImageBitmap>,
 ) {
     companion object {
+        /** Motivo por el que no se pudo cargar (se enseña en pantalla para poder corregirlo). */
+        var lastError: String? = null
+
         fun load(): IntroImages? {
-            fun img(name: String): ImageBitmap = Assets.bitmap(name) ?: error("falta $name")
+            fun img(name: String): ImageBitmap {
+                val data = readAsset(name) ?: error("no está dentro de la app: $name")
+                return decodeImage(data) ?: error("no se pudo leer la imagen $name (${data.size} bytes)")
+            }
             return runCatching {
                 IntroImages(
                     body = img("intro_body.png"),
@@ -143,7 +150,7 @@ private class IntroImages(
                         "intro_pop4.png", "intro_pop5.png", "intro_pop6.png",
                     ).map(::img),
                 )
-            }.getOrNull()
+            }.onFailure { lastError = it.message }.getOrNull()
         }
     }
 }
@@ -172,6 +179,7 @@ fun IntroScreen(
     val exit = remember { Animatable(0f) }
     val proceed = remember { CompletableDeferred<Unit>() }
     val startedAt = remember { TimeSource.Monotonic.markNow() }
+    val failedSkip = remember { CompletableDeferred<Unit>() }
     var failed by remember { mutableStateOf(false) }
     val images by produceState<IntroImages?>(null) {
         value = withContext(Dispatchers.Default) { IntroImages.load() }
@@ -180,7 +188,10 @@ fun IntroScreen(
 
     fun skip() {
         // Un margen para que la pulsación que abrió la app no la salte de golpe.
-        if (startedAt.elapsedNow().inWholeMilliseconds > 350) proceed.complete(Unit)
+        if (startedAt.elapsedNow().inWholeMilliseconds > 350) {
+            proceed.complete(Unit)
+            failedSkip.complete(Unit)
+        }
     }
     DisposableEffect(Unit) {
         IntroGate.skip = { skip() }
@@ -188,6 +199,8 @@ fun IntroScreen(
     }
     LaunchedEffect(failed) {
         if (failed) {
+            // Se deja a la vista el motivo unos segundos (o hasta tocar la pantalla) y se sigue a la app.
+            withTimeoutOrNull(8_000L) { failedSkip.await() }
             onReveal(1f)
             onFinished()
         }
@@ -229,12 +242,17 @@ fun IntroScreen(
 
     val ribbon = remember { FilmRibbon() }
     val strip = remember { Path() }
-    Canvas(
-        Modifier
-            .fillMaxSize()
-            .pointerInput(Unit) { detectTapGestures { skip() } },
-    ) {
-        drawIntro(clock, exit.value, waiting.value, images, ribbon, true, strip)
+    Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { skip() } }) {
+        Canvas(Modifier.fillMaxSize()) {
+            drawIntro(clock, exit.value, waiting.value, images, ribbon, true, strip)
+        }
+        if (failed) {
+            androidx.compose.material3.Text(
+                "No se pudo cargar la animación de entrada:\n${IntroImages.lastError ?: "motivo desconocido"}\n\n(toca para continuar)",
+                color = Color.White,
+                modifier = Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = 0.75f)).padding(24.dp),
+            )
+        }
     }
 }
 

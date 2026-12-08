@@ -216,7 +216,7 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                     selected = config.player,
                     onSelect = { onChange(config.copy(player = it)) },
                 )
-                Caption("Integrado: reproductor de Apple dentro de Bambi (solo MP4, M4V, MOV y HLS; no abre MKV). Automático usa el integrado cuando el vídeo es MP4 y, si no, abre Infuse o VLC (gratuitos en la App Store, abren también MKV).")
+                Caption("Integrado: el vídeo se reproduce dentro de Bambi con VLC (MKV, subtítulos y varias pistas de audio). Automático usa el integrado siempre que puede. Infuse y VLC abren el vídeo en esas apps, si las tienes instaladas.")
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     "Reproducir al pulsar un episodio",

@@ -12,6 +12,10 @@ struct ComposeView: UIViewControllerRepresentable {
 
 @main
 struct BambiApp: App {
+    init() {
+        VLCBridge.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             ComposeView()

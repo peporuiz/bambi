@@ -53,7 +53,18 @@ private fun topViewController(): UIViewController? {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-actual fun playEmbedded(url: String): Boolean {
+actual fun canPlayEmbedded(url: String): Boolean =
+    PlayerBridge.openVlc != null || ExternalPlayer.isNativeFormat(url)
+
+@OptIn(ExperimentalForeignApi::class)
+actual fun playEmbedded(url: String, title: String): Boolean {
+    // Con VLC integrado (lo registra la parte Swift de la app) se abre ahí: reproduce MKV y subtítulos.
+    PlayerBridge.openVlc?.let { show ->
+        show(url, title)
+        return true
+    }
+    // Si no estuviera VLC, el reproductor de Apple, solo para MP4/HLS.
+    if (!ExternalPlayer.isNativeFormat(url)) return false
     val nsUrl = NSURL.URLWithString(url) ?: return false
     val host = topViewController() ?: return false
     // Para que se oiga aunque el interruptor de silencio del iPhone esté activado.
