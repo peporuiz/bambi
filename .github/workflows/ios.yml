@@ -1,0 +1,82 @@
+# Compila la app para iPhone/iPad en un Mac de GitHub y deja un .ipa SIN FIRMAR como descarga.
+# El .ipa se firma después, en tu iPhone, con SideStore o AltStore y tu Apple ID gratuito.
+name: iOS app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ios]
+    paths:
+      - "apple/**"
+      - ".github/workflows/ios.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Choose Xcode 16 (compatible with Kotlin 2.1)
+        run: |
+          for v in 16.4 16.3 16.2 16.1 16.0; do
+            if [ -d "/Applications/Xcode_$v.app" ]; then
+              sudo xcode-select -s "/Applications/Xcode_$v.app"
+              break
+            fi
+          done
+          xcodebuild -version
+
+      - name: Build the Kotlin framework
+        working-directory: apple
+        run: gradle --no-daemon linkReleaseFrameworkIosArm64
+
+      - name: Create the Xcode project
+        working-directory: apple/iosApp
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build the app (unsigned)
+        working-directory: apple/iosApp
+        run: |
+          xcodebuild \
+            -project Bambi.xcodeproj \
+            -scheme Bambi \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../build/xcode \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package the .ipa
+        run: |
+          set -euo pipefail
+          APP=$(find apple/build/xcode/Build/Products -name "Bambi.app" -maxdepth 3 | head -n 1)
+          echo "App: $APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          (cd out && zip -qry Bambi.ipa Payload)
+          ls -la out
+
+      - name: Upload the .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bambi-iOS
+          path: out/Bambi.ipa
