@@ -212,11 +212,11 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
             SettingsSection("Reproducción") {
                 Label("Reproductor")
                 Choice(
-                    options = listOf("Automático" to "auto", "Infuse" to "infuse", "VLC" to "vlc"),
+                    options = listOf("Automático" to "auto", "Integrado" to "embedded", "Infuse" to "infuse", "VLC" to "vlc"),
                     selected = config.player,
                     onSelect = { onChange(config.copy(player = it)) },
                 )
-                Caption("El vídeo se abre en otra app (en el iPhone y el iPad no se reproduce dentro de Bambi). Automático usa Infuse si lo tienes y, si no, VLC. Los dos son gratuitos en la App Store y abren también MKV.")
+                Caption("Integrado: reproductor de Apple dentro de Bambi (solo MP4, M4V, MOV y HLS; no abre MKV). Automático usa el integrado cuando el vídeo es MP4 y, si no, abre Infuse o VLC (gratuitos en la App Store, abren también MKV).")
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     "Reproducir al pulsar un episodio",

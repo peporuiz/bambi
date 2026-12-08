@@ -13,6 +13,9 @@ expect fun openExternal(url: String): Boolean
 /** ¿Hay alguna app instalada que sepa abrir este tipo de enlace (por ejemplo `infuse://`)? */
 expect fun canOpen(url: String): Boolean
 
+/** Reproduce [url] con el reproductor de Apple dentro de la app (pantalla completa). Solo MP4/M4V/MOV/HLS. */
+expect fun playEmbedded(url: String): Boolean
+
 /** Copia un texto al portapapeles. */
 expect fun copyToClipboard(text: String)
 
@@ -54,7 +57,7 @@ fun encodeUrl(value: String): String = buildString {
     }
 }
 
-/** Reproductores externos de iPhone y iPad. Infuse y VLC abren casi cualquier formato, también MKV. */
+/** Reproducción: el reproductor integrado de Apple (MP4, M4V, MOV y HLS) o, para MKV y demás, Infuse o VLC. */
 object ExternalPlayer {
     private const val INFUSE = "infuse://"
     private const val VLC = "vlc-x-callback://"
@@ -62,8 +65,27 @@ object ExternalPlayer {
     private fun infuseUrl(url: String) = "infuse://x-callback-url/play?url=" + encodeUrl(url)
     private fun vlcUrl(url: String) = "vlc-x-callback://x-callback-url/stream?url=" + encodeUrl(url)
 
-    /** Abre [url] en el reproductor elegido (auto, infuse o vlc) y devuelve un mensaje para el usuario. */
+    /** ¿El reproductor de Apple sabe abrir este enlace? Se mira la extensión del archivo. */
+    fun isNativeFormat(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return listOf(".mp4", ".m4v", ".mov", ".m3u8").any { path.endsWith(it) }
+    }
+
+    /** Reproduce [url] según la preferencia (auto, embedded, infuse o vlc) y devuelve un mensaje para el usuario. */
     fun open(url: String, preference: String): String {
+        val native = isNativeFormat(url)
+        if (preference == "embedded" || (preference == "auto" && native)) {
+            if (native && playEmbedded(url)) return "Reproduciendo…"
+            if (!native) {
+                val result = openExternalPlayer(url, "auto")
+                return "Este vídeo no es MP4 (el reproductor integrado no abre MKV). $result"
+            }
+            return "No se pudo abrir el reproductor integrado."
+        }
+        return openExternalPlayer(url, preference)
+    }
+
+    private fun openExternalPlayer(url: String, preference: String): String {
         val order = when (preference) {
             "infuse" -> listOf("infuse")
             "vlc" -> listOf("vlc")

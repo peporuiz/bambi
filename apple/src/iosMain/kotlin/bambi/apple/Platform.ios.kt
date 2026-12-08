@@ -10,6 +10,10 @@ import io.ktor.client.engine.darwin.Darwin
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import platform.AVFoundation.AVAudioSession
+import platform.AVFoundation.AVAudioSessionCategoryPlayback
+import platform.AVFoundation.AVPlayer
+import platform.AVKit.AVPlayerViewController
 import platform.Foundation.NSApplicationSupportDirectory
 import platform.Foundation.NSBundle
 import platform.Foundation.NSData
@@ -24,6 +28,8 @@ import platform.Foundation.dataWithContentsOfFile
 import platform.Foundation.timeIntervalSince1970
 import platform.Foundation.writeToFile
 import platform.UIKit.UIApplication
+import platform.UIKit.UIModalPresentationFullScreen
+import platform.UIKit.UIViewController
 import platform.UIKit.UIPasteboard
 import platform.posix.memcpy
 
@@ -36,6 +42,27 @@ actual fun openExternal(url: String): Boolean {
 actual fun canOpen(url: String): Boolean {
     val nsUrl = NSURL.URLWithString(url) ?: return false
     return UIApplication.sharedApplication.canOpenURL(nsUrl)
+}
+
+/** La pantalla que está encima de todo ahora mismo (para poder mostrar el reproductor sobre ella). */
+private fun topViewController(): UIViewController? {
+    var top = UIApplication.sharedApplication.keyWindow?.rootViewController
+    while (top?.presentedViewController != null) top = top.presentedViewController
+    return top
+}
+
+@OptIn(ExperimentalForeignApi::class)
+actual fun playEmbedded(url: String): Boolean {
+    val nsUrl = NSURL.URLWithString(url) ?: return false
+    val host = topViewController() ?: return false
+    // Para que se oiga aunque el interruptor de silencio del iPhone esté activado.
+    AVAudioSession.sharedInstance().setCategory(AVAudioSessionCategoryPlayback, null)
+    val player = AVPlayer.playerWithURL(nsUrl)
+    val controller = AVPlayerViewController()
+    controller.player = player
+    controller.modalPresentationStyle = UIModalPresentationFullScreen
+    host.presentViewController(controller, animated = true, completion = { player.play() })
+    return true
 }
 
 actual fun copyToClipboard(text: String) {

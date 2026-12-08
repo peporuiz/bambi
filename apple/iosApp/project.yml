@@ -21,6 +21,8 @@ targets:
     dependencies:
       - framework: ../build/bin/iosArm64/releaseFramework/Shared.framework
         embed: false      # el framework es estático: se une dentro del ejecutable
+      - sdk: AVKit.framework        # reproductor de vídeo integrado
+      - sdk: AVFoundation.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shieldstream.bambi.ios
