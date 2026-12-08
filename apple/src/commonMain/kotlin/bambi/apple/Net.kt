@@ -95,6 +95,18 @@ class TmdbClient {
 
     suspend fun trendingTv(key: String, page: Int = 1): TmdbPaginated<TmdbTvDto> = call("trending/tv/week", key, page(page))
 
+    suspend fun discoverMovies(key: String, genres: String, page: Int = 1): TmdbPaginated<TmdbMovieDto> =
+        call(
+            "discover/movie", key,
+            mapOf("with_genres" to genres, "sort_by" to "popularity.desc", "vote_count.gte" to "300") + page(page),
+        )
+
+    suspend fun discoverTv(key: String, genres: String, page: Int = 1): TmdbPaginated<TmdbTvDto> =
+        call(
+            "discover/tv", key,
+            mapOf("with_genres" to genres, "sort_by" to "popularity.desc", "vote_count.gte" to "100") + page(page),
+        )
+
     suspend fun discoverMovieQuery(key: String, params: Map<String, String>): TmdbPaginated<TmdbMovieDto> =
         call("discover/movie", key, params)
 

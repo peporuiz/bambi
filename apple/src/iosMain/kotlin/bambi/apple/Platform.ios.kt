@@ -86,6 +86,7 @@ actual fun decodeImage(bytes: ByteArray): ImageBitmap? =
 
 actual fun fontFamilyFromBytes(identity: String, data: ByteArray): FontFamily = FontFamily(Font(identity, data))
 
+@OptIn(ExperimentalForeignApi::class)
 actual object Storage {
     actual val location: String by lazy {
         val base = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, true)
