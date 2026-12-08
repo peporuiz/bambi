@@ -4,16 +4,16 @@ import Shared
 /// Une la interfaz de Kotlin con el reproductor VLC de Swift: Kotlin avisa y aquí se abre la pantalla de vídeo.
 enum VLCBridge {
     static func install() {
-        PlayerBridge.shared.openVlc = { link, title in
+        PlayerBridge.shared.openVlc = { link, title, skip in
             DispatchQueue.main.async {
-                present(link: link, title: title)
+                present(link: link, title: title, introSkip: Int(skip))
             }
         }
     }
 
-    private static func present(link: String, title: String) {
+    private static func present(link: String, title: String, introSkip: Int?) {
         guard let url = URL(string: link), let host = topController() else { return }
-        let player = VLCPlayerViewController(url: url, title: title)
+        let player = VLCPlayerViewController(url: url, title: title, introSkip: introSkip)
         host.present(player, animated: true)
     }
 

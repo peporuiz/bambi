@@ -35,7 +35,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -113,15 +115,29 @@ private fun <T> Choice(options: List<Pair<String, T>>, selected: T, onSelect: (T
 
 @Composable
 private fun KeyField(value: String, onValue: (String) -> Unit, label: String) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValue,
-        label = { Text(label) },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
-        modifier = Modifier.fillMaxWidth(),
-    )
+    var visible by remember { mutableStateOf(false) }
+    Column {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValue,
+            label = { Text(label) },
+            singleLine = true,
+            visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.None,
+                autoCorrectEnabled = false,
+                keyboardType = KeyboardType.Ascii,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        // En iPhone el menú de pegar no siempre aparece al mantener pulsado: estos botones lo hacen directamente.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            PillChip("Pegar", selected = false, onClick = { readClipboard()?.trim()?.takeIf { it.isNotEmpty() }?.let(onValue) })
+            PillChip(if (visible) "Ocultar" else "Mostrar", selected = visible, onClick = { visible = !visible })
+            if (value.isNotEmpty()) PillChip("Borrar", selected = false, onClick = { onValue("") })
+        }
+    }
 }
 
 private val qualityOptions = listOf(Quality.SD, Quality.HD_720, Quality.FHD_1080, Quality.QHD_1440, Quality.UHD_2160)
@@ -217,6 +233,14 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                     onSelect = { onChange(config.copy(player = it)) },
                 )
                 Caption("Integrado: el vídeo se reproduce dentro de Bambi con VLC (MKV, subtítulos y varias pistas de audio). Automático usa el integrado siempre que puede. Infuse y VLC abren el vídeo en esas apps, si las tienes instaladas.")
+                Spacer(Modifier.height(10.dp))
+                Label("Botón «Saltar introducción» (series)")
+                Choice(
+                    options = listOf("60 s" to 60, "85 s" to 85, "90 s" to 90, "120 s" to 120),
+                    selected = config.skipIntroSeconds,
+                    onSelect = { onChange(config.copy(skipIntroSeconds = it)) },
+                )
+                Caption("Al ver una serie aparece un botón flotante durante los primeros minutos: al pulsarlo, el vídeo salta estos segundos.")
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     "Reproducir al pulsar un episodio",

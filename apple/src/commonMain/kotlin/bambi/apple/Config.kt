@@ -28,6 +28,8 @@ data class AppConfig(
     val debridTokens: Map<String, String> = emptyMap(),
     /** auto, infuse o vlc */
     val player: String = "auto",
+    /** Segundos que salta el botón flotante "Saltar introducción" de las series. */
+    val skipIntroSeconds: Int = 85,
 
     // Fuentes
     /** Pone antes las fuentes en castellano. */

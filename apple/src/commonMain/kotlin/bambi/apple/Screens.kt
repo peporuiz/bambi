@@ -649,7 +649,7 @@ fun DetailScreen(
     }
 
     fun playOption(option: StreamOption) {
-        message = ExternalPlayer.open(option.url, config.player, base.title)
+        message = ExternalPlayer.open(option.url, config.player, base.title, if (base.isTv) config.skipIntroSeconds else 0)
     }
 
     fun playBest(req: Req) {

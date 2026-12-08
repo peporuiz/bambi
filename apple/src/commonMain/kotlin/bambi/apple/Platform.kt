@@ -16,8 +16,11 @@ expect fun canOpen(url: String): Boolean
 /** ¿Puede la app reproducir [url] dentro de sí misma? (con VLC integrado, casi todo; si no, solo MP4/HLS) */
 expect fun canPlayEmbedded(url: String): Boolean
 
-/** Reproduce [url] dentro de la app, a pantalla completa. [title] es el nombre que se ve arriba. */
-expect fun playEmbedded(url: String, title: String): Boolean
+/** Reproduce [url] dentro de la app, a pantalla completa. [title] se ve arriba; con [introSkipSeconds] > 0 sale el botón "Saltar introducción". */
+expect fun playEmbedded(url: String, title: String, introSkipSeconds: Int): Boolean
+
+/** Lo último que se copió (para el botón Pegar de las claves). */
+expect fun readClipboard(): String?
 
 /** Copia un texto al portapapeles. */
 expect fun copyToClipboard(text: String)
@@ -75,10 +78,10 @@ object ExternalPlayer {
     }
 
     /** Reproduce [url] según la preferencia (auto, embedded, infuse o vlc) y devuelve un mensaje para el usuario. */
-    fun open(url: String, preference: String, title: String = ""): String {
+    fun open(url: String, preference: String, title: String = "", introSkipSeconds: Int = 0): String {
         val embedded = canPlayEmbedded(url)
         if (preference == "embedded" || (preference == "auto" && embedded)) {
-            if (embedded && playEmbedded(url, title)) return "Reproduciendo…"
+            if (embedded && playEmbedded(url, title, introSkipSeconds)) return "Reproduciendo…"
             return "El reproductor integrado no puede abrir este vídeo. " + openExternalPlayer(url, "auto")
         }
         return openExternalPlayer(url, preference)

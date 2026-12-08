@@ -10,6 +10,7 @@ import VLCKit
 final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private let url: URL
     private let titleText: String
+    private let introSkip: Int?
     private let player = VLCMediaPlayer()
     private let media: VLCMedia
 
@@ -26,15 +27,21 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private let slider = UISlider()
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
+    private let skipIntroButton = UIButton(type: .system)
 
     private var timer: Timer?
     private var hideWork: DispatchWorkItem?
     private var scrubbing = false
     private var controlsVisible = true
+    private var started = false
+    private var lastTime: Int32 = -1
+    private var stalledTicks = 0
+    private var introHandled = false
 
-    init(url: URL, title: String) {
+    init(url: URL, title: String, introSkip: Int?) {
         self.url = url
         self.titleText = title
+        self.introSkip = introSkip
         self.media = VLCMedia(url: url)
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
@@ -195,8 +202,25 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         spinner.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(spinner)
 
+        // Botón flotante para saltar la introducción de las series.
+        var config = UIButton.Configuration.filled()
+        config.title = "Saltar introducción"
+        config.image = UIImage(systemName: "forward.end.fill")
+        config.imagePadding = 8
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = UIColor.white.withAlphaComponent(0.92)
+        config.baseForegroundColor = .black
+        skipIntroButton.configuration = config
+        skipIntroButton.alpha = 0
+        skipIntroButton.isHidden = true
+        skipIntroButton.addTarget(self, action: #selector(skipIntroTapped), for: .touchUpInside)
+        skipIntroButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(skipIntroButton)
+
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
+            skipIntroButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
+            skipIntroButton.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -84),
             top.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
             top.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
             top.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
@@ -284,11 +308,52 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private func refresh() {
         let icon = player.isPlaying ? "pause.fill" : "play.fill"
         playButton.setImage(symbol(icon, size: 46), for: .normal)
+
+        // La rueda de carga: gira hasta que el vídeo avanza, y vuelve a girar solo si se queda parado.
+        let now = player.time.intValue
+        if player.isPlaying && now != lastTime && now > 0 {
+            started = true
+            stalledTicks = 0
+            spinner.stopAnimating()
+        } else if started && player.isPlaying {
+            stalledTicks += 1
+            if stalledTicks >= 3 { spinner.startAnimating() }
+        } else if started && !player.isPlaying {
+            spinner.stopAnimating()
+        }
+        lastTime = now
+
+        updateIntroButton(elapsedMs: Int(now))
+
         let total = Int(media.length.intValue)
         guard !scrubbing, total > 0 else { return }
         slider.value = player.position
-        elapsedLabel.text = format(Int(player.time.intValue))
-        remainingLabel.text = "-" + format(total - Int(player.time.intValue))
+        elapsedLabel.text = format(Int(now))
+        remainingLabel.text = "-" + format(total - Int(now))
+    }
+
+    /// El botón de saltar introducción se ve entre los 5 segundos y los 8 minutos, hasta que se pulsa.
+    private func updateIntroButton(elapsedMs: Int) {
+        guard introSkip != nil, !introHandled else { return }
+        let show = elapsedMs >= 5_000 && elapsedMs <= 8 * 60_000
+        if show && skipIntroButton.isHidden {
+            skipIntroButton.isHidden = false
+            UIView.animate(withDuration: 0.25) { self.skipIntroButton.alpha = 1 }
+        } else if !show && !skipIntroButton.isHidden && elapsedMs > 8 * 60_000 {
+            hideIntroButton()
+        }
+    }
+
+    private func hideIntroButton() {
+        introHandled = true
+        UIView.animate(withDuration: 0.2, animations: { self.skipIntroButton.alpha = 0 }) { _ in
+            self.skipIntroButton.isHidden = true
+        }
+    }
+
+    @objc private func skipIntroTapped() {
+        player.jumpForward(Int32(introSkip ?? 85))
+        hideIntroButton()
     }
 
     private func audioActions() -> [UIAction] {
@@ -319,10 +384,13 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             switch self.player.state {
-            case .opening, .buffering:
+            case .opening:
                 self.spinner.startAnimating()
+            case .buffering:
+                // VLC avisa de "buffering" también mientras se reproduce: solo cuenta antes de empezar.
+                if !self.started { self.spinner.startAnimating() }
             case .playing:
-                self.spinner.stopAnimating()
+                if !self.started { self.spinner.startAnimating() }
             case .error:
                 self.spinner.stopAnimating()
                 self.showError()

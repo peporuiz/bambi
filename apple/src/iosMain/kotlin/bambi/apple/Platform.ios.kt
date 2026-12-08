@@ -57,10 +57,10 @@ actual fun canPlayEmbedded(url: String): Boolean =
     PlayerBridge.openVlc != null || ExternalPlayer.isNativeFormat(url)
 
 @OptIn(ExperimentalForeignApi::class)
-actual fun playEmbedded(url: String, title: String): Boolean {
+actual fun playEmbedded(url: String, title: String, introSkipSeconds: Int): Boolean {
     // Con VLC integrado (lo registra la parte Swift de la app) se abre ahí: reproduce MKV y subtítulos.
     PlayerBridge.openVlc?.let { show ->
-        show(url, title)
+        show(url, title, if (introSkipSeconds > 0) introSkipSeconds.toString() else "")
         return true
     }
     // Si no estuviera VLC, el reproductor de Apple, solo para MP4/HLS.
@@ -76,6 +76,8 @@ actual fun playEmbedded(url: String, title: String): Boolean {
     host.presentViewController(controller, animated = true, completion = { player.play() })
     return true
 }
+
+actual fun readClipboard(): String? = UIPasteboard.generalPasteboard.string
 
 actual fun copyToClipboard(text: String) {
     UIPasteboard.generalPasteboard.string = text
@@ -97,9 +99,12 @@ private fun NSData.toKotlinBytes(): ByteArray {
 }
 
 actual fun readAsset(name: String): ByteArray? {
-    val dot = name.lastIndexOf('.')
-    val base = if (dot > 0) name.substring(0, dot) else name
-    val extension = if (dot > 0) name.substring(dot + 1) else null
+    // Los PNG van dentro de la app con extensión .pngdata: así Xcode no los convierte a su formato propio
+    // (que Skia no sabe leer) y llegan tal cual.
+    val file = if (name.endsWith(".png")) name.removeSuffix(".png") + ".pngdata" else name
+    val dot = file.lastIndexOf('.')
+    val base = if (dot > 0) file.substring(0, dot) else file
+    val extension = if (dot > 0) file.substring(dot + 1) else null
     val path = NSBundle.mainBundle.pathForResource(base, extension) ?: return null
     return NSData.dataWithContentsOfFile(path)?.toKotlinBytes()
 }
