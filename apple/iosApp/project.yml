@@ -23,6 +23,7 @@ targets:
         embed: false      # el framework es estático: se une dentro del ejecutable
       - sdk: AVKit.framework        # reproductor de vídeo integrado
       - sdk: AVFoundation.framework
+      - sdk: AVFAudio.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.shieldstream.bambi.ios
