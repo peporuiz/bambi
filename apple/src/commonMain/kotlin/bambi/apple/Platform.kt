@@ -4,6 +4,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 
 /** Lo que cambia entre plataformas. En iPhone y iPad lo implementa `Platform.ios.kt`. */
 
@@ -16,8 +18,8 @@ expect fun canOpen(url: String): Boolean
 /** ¿Puede la app reproducir [url] dentro de sí misma? (con VLC integrado, casi todo; si no, solo MP4/HLS) */
 expect fun canPlayEmbedded(url: String): Boolean
 
-/** Reproduce [url] dentro de la app, a pantalla completa. [title] se ve arriba; con [introSkipSeconds] > 0 sale el botón "Saltar introducción". */
-expect fun playEmbedded(url: String, title: String, introSkipSeconds: Int): Boolean
+/** Reproduce [url] dentro de la app, a pantalla completa. [title] se ve arriba; [options] es un [PlayOptions] en JSON. */
+expect fun playEmbedded(url: String, title: String, options: String): Boolean
 
 /** Lo último que se copió (para el botón Pegar de las claves). */
 expect fun readClipboard(): String?
@@ -63,6 +65,29 @@ fun encodeUrl(value: String): String = buildString {
     }
 }
 
+/**
+ * Lo que el reproductor integrado necesita saber además del enlace. Todo en milisegundos; -1 = no hay dato.
+ * Se pasa a Swift como JSON para no depender de tipos numéricos del puente.
+ */
+@Serializable
+data class PlayOptions(
+    val startMs: Int = 0,
+    val recapStartMs: Int = -1,
+    val recapEndMs: Int = -1,
+    val introStartMs: Int = -1,
+    val introEndMs: Int = -1,
+    /** Salto fijo en segundos cuando no hay datos de la serie (0 = no ofrecerlo). */
+    val fallbackSkipSec: Int = 0,
+)
+
+/** Aviso de progreso de lo que se está reproduciendo (lo llama el reproductor cada pocos segundos y al cerrar). */
+object PlaybackHub {
+    var listener: ((Long, Long) -> Unit)? = null
+    fun report(positionMs: Long, durationMs: Long) {
+        listener?.invoke(positionMs, durationMs)
+    }
+}
+
 /** Reproducción: el reproductor integrado de la app (VLC) y, si no estuviera, Infuse o VLC como apps externas. */
 object ExternalPlayer {
     private const val INFUSE = "infuse://"
@@ -78,10 +103,10 @@ object ExternalPlayer {
     }
 
     /** Reproduce [url] según la preferencia (auto, embedded, infuse o vlc) y devuelve un mensaje para el usuario. */
-    fun open(url: String, preference: String, title: String = "", introSkipSeconds: Int = 0): String {
+    fun open(url: String, preference: String, title: String = "", options: PlayOptions = PlayOptions()): String {
         val embedded = canPlayEmbedded(url)
         if (preference == "embedded" || (preference == "auto" && embedded)) {
-            if (embedded && playEmbedded(url, title, introSkipSeconds)) return "Reproduciendo…"
+            if (embedded && playEmbedded(url, title, Json.encodeToString(PlayOptions.serializer(), options))) return "Reproduciendo…"
             return "El reproductor integrado no puede abrir este vídeo. " + openExternalPlayer(url, "auto")
         }
         return openExternalPlayer(url, preference)

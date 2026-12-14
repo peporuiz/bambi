@@ -51,7 +51,7 @@ sealed interface Screen {
     data object Settings : Screen
     data object MyList : Screen
     data class Category(val spec: Repo.CategorySpec) : Screen
-    data class Detail(val poster: Poster) : Screen
+    data class Detail(val poster: Poster, val resume: ResumeEntry? = null) : Screen
     data class PersonPage(val person: Person) : Screen
 }
 
@@ -183,6 +183,7 @@ private fun AppContent(state: AppState) {
                     Screen.Home -> SectionScreen(
                         Repo.Section.HOME, state.config, state.home, state.library,
                         onOpen = { state.push(Screen.Detail(it)) },
+                        onResume = { state.push(Screen.Detail(it.poster, it)) },
                         onCategory = { state.push(Screen.Category(it)) },
                         onSurprise = { state.surprise() },
                     )
@@ -204,6 +205,7 @@ private fun AppContent(state: AppState) {
                     is Screen.Category -> CategoryScreen(top.spec, state.config) { state.push(Screen.Detail(it)) }
                     is Screen.Detail -> DetailScreen(
                         base = top.poster,
+                        resume = top.resume,
                         config = state.config,
                         hub = state.hub,
                         library = state.library,

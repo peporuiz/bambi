@@ -30,6 +30,8 @@ data class AppConfig(
     val player: String = "auto",
     /** Segundos que salta el botón flotante "Saltar introducción" de las series. */
     val skipIntroSeconds: Int = 85,
+    /** Si no hay datos de la serie, ofrecer un salto fijo de [skipIntroSeconds] (por defecto no, para no saltar de más). */
+    val skipFallback: Boolean = false,
 
     // Fuentes
     /** Pone antes las fuentes en castellano. */

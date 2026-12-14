@@ -57,10 +57,10 @@ actual fun canPlayEmbedded(url: String): Boolean =
     PlayerBridge.openVlc != null || ExternalPlayer.isNativeFormat(url)
 
 @OptIn(ExperimentalForeignApi::class)
-actual fun playEmbedded(url: String, title: String, introSkipSeconds: Int): Boolean {
+actual fun playEmbedded(url: String, title: String, options: String): Boolean {
     // Con VLC integrado (lo registra la parte Swift de la app) se abre ahí: reproduce MKV y subtítulos.
     PlayerBridge.openVlc?.let { show ->
-        show(url, title, if (introSkipSeconds > 0) introSkipSeconds.toString() else "")
+        show(url, title, options)
         return true
     }
     // Si no estuviera VLC, el reproductor de Apple, solo para MP4/HLS.

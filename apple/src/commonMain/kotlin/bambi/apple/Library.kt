@@ -11,7 +11,29 @@ data class LibraryData(
     val myList: List<Poster> = emptyList(),
     /** Lo último que has reproducido, lo más reciente primero. */
     val recent: List<Poster> = emptyList(),
+    /** Qué se estaba viendo (y por dónde iba), un registro por título, el más reciente primero. */
+    val resume: List<ResumeEntry> = emptyList(),
 )
+
+/** Dónde se quedó un título: para películas solo la posición; para series, también temporada y episodio. */
+@Serializable
+data class ResumeEntry(
+    val poster: Poster,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val episodeName: String = "",
+    val positionMs: Long = 0,
+    val durationMs: Long = 0,
+    /** true cuando el episodio anterior se acabó y este es el siguiente (empieza desde cero). */
+    val isNext: Boolean = false,
+) {
+    val fraction: Float
+        get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+
+    /** "T2 · E5" para series, vacío para películas. */
+    val episodeCode: String
+        get() = if (season != null && episode != null) "T$season · E$episode" else ""
+}
 
 /** "Mi lista" y "Seguir viendo": se guardan en un archivo junto a los ajustes. */
 class Library {
@@ -52,4 +74,34 @@ class Library {
     }
 
     fun clearRecent() = update(data.copy(recent = emptyList()))
+
+    /** Lo que se estaba viendo de este título, si hay algo guardado. */
+    fun resumeFor(p: Poster): ResumeEntry? = data.resume.firstOrNull { it.poster.id == p.id && it.poster.isTv == p.isTv }
+
+    /**
+     * Guarda por dónde va la reproducción. Al llegar casi al final (95 %) la película se da por vista y se quita;
+     * en una serie se deja preparado el episodio siguiente.
+     */
+    fun saveProgress(
+        poster: Poster,
+        season: Int?,
+        episode: Int?,
+        episodeName: String,
+        positionMs: Long,
+        durationMs: Long,
+    ) {
+        if (positionMs < 3_000) return
+        val rest = data.resume.filterNot { it.poster.id == poster.id && it.poster.isTv == poster.isTv }
+        val finished = durationMs > 0 && positionMs >= durationMs * 95 / 100
+        val entry = when {
+            finished && poster.isTv && season != null && episode != null ->
+                ResumeEntry(poster, season, episode + 1, "", 0, 0, isNext = true)
+            finished -> null
+            else -> ResumeEntry(poster, season, episode, episodeName, positionMs, durationMs)
+        }
+        update(data.copy(resume = (listOfNotNull(entry) + rest).take(12)))
+    }
+
+    fun dropResume(p: Poster) =
+        update(data.copy(resume = data.resume.filterNot { it.poster.id == p.id && it.poster.isTv == p.isTv }))
 }

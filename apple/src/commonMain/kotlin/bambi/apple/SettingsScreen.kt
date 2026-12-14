@@ -234,13 +234,21 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                 )
                 Caption("Integrado: el vídeo se reproduce dentro de Bambi con VLC (MKV, subtítulos y varias pistas de audio). Automático usa el integrado siempre que puede. Infuse y VLC abren el vídeo en esas apps, si las tienes instaladas.")
                 Spacer(Modifier.height(10.dp))
-                Label("Botón «Saltar introducción» (series)")
+                Label("Botones «Saltar resumen» y «Saltar introducción» (series)")
+                Caption("Al ver una serie aparecen, solo unos segundos, los botones flotantes para saltar el resumen del capítulo anterior y la introducción. Los tiempos exactos de cada episodio se descargan de TheIntroDB (base de datos comunitaria y gratuita), así que se ajustan solos a cada serie.")
+                Spacer(Modifier.height(10.dp))
+                ToggleRow(
+                    "Salto fijo si no hay datos del episodio",
+                    "Si TheIntroDB no tiene los tiempos de un episodio, ofrece un botón «Saltar introducción» que salta los segundos de abajo. Desactivado: no aparece ningún botón.",
+                    config.skipFallback,
+                ) { onChange(config.copy(skipFallback = it)) }
+                Spacer(Modifier.height(10.dp))
+                Label("Segundos del salto fijo")
                 Choice(
                     options = listOf("60 s" to 60, "85 s" to 85, "90 s" to 90, "120 s" to 120),
                     selected = config.skipIntroSeconds,
                     onSelect = { onChange(config.copy(skipIntroSeconds = it)) },
                 )
-                Caption("Al ver una serie aparece un botón flotante durante los primeros minutos: al pulsarlo, el vídeo salta estos segundos.")
                 Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     "Reproducir al pulsar un episodio",

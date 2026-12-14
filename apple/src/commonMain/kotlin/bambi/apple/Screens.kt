@@ -376,6 +376,7 @@ fun SectionScreen(
     onOpen: (Poster) -> Unit,
     onCategory: (Repo.CategorySpec) -> Unit,
     onSurprise: () -> Unit,
+    onResume: (ResumeEntry) -> Unit = {},
 ) {
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(config.tmdbKey) {
@@ -409,6 +410,9 @@ fun SectionScreen(
                 }
                 if (section == Repo.Section.HOME) {
                     item { CategoryChips(config.homeCategories, onCategory, onSurprise) }
+                    if (library.data.resume.isNotEmpty()) {
+                        item { ContinueRow(library.data.resume, onResume) }
+                    }
                 }
                 val mine = if (section == Repo.Section.HOME) {
                     listOfNotNull(
@@ -422,6 +426,87 @@ fun SectionScreen(
             }
         }
     }
+}
+
+/** "Continuar viendo": tarjetas anchas con la imagen, por dónde ibas y una barra de progreso. */
+@Composable
+private fun ContinueRow(entries: List<ResumeEntry>, onResume: (ResumeEntry) -> Unit) {
+    val layout = appLayout()
+    val pad = layout.pad
+    Column {
+        Text(
+            "Continuar viendo",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.padding(start = pad, top = 10.dp),
+        )
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = pad, vertical = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(entries) { entry -> ContinueCard(entry, if (layout.compact) 240.dp else 300.dp, onResume) }
+        }
+    }
+}
+
+@Composable
+private fun ContinueCard(entry: ResumeEntry, width: Dp, onResume: (ResumeEntry) -> Unit) {
+    val hover = rememberHover(true) { onResume(entry) }
+    val shape = RoundedCornerShape(8.dp)
+    val p = entry.poster
+    Column(Modifier.width(width)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .then(hover.modifier)
+                .clip(shape)
+                .background(AppColors.Placeholder)
+                .then(if (hover.hovered) Modifier.border(2.dp, Color.White, shape) else Modifier),
+        ) {
+            val image = p.backdrop ?: p.poster
+            if (image != null) {
+                RemoteImage(if (p.backdrop != null) TmdbImages.backdrop(image) else TmdbImages.poster(image), Modifier.fillMaxSize())
+            }
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(0.45f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.75f)),
+                ),
+            )
+            Box(
+                Modifier.align(Alignment.Center).size(46.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))
+                    .border(2.dp, Color.White, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                GlyphIcon(Glyph.Play, Color.White, size = 22.dp)
+            }
+            if (entry.fraction > 0f) {
+                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(Color.White.copy(alpha = 0.3f))) {
+                    Box(Modifier.fillMaxWidth(entry.fraction).fillMaxHeight().background(AppColors.Accent))
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(p.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+        val detail = when {
+            entry.isNext -> listOf("Siguiente", entry.episodeCode).filter { it.isNotBlank() }.joinToString(" · ")
+            entry.positionMs > 0 -> listOf(entry.episodeCode, formatClock(entry.positionMs)).filter { it.isNotBlank() }.joinToString(" · ")
+            else -> entry.episodeCode
+        }
+        if (detail.isNotBlank()) {
+            Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = AppColors.Grey)
+        }
+    }
+}
+
+/** 83 000 ms → "1:23"; con horas, "1:02:03". */
+fun formatClock(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val sec = total % 60
+    val mm = m.toString().padStart(2, '0')
+    val ss = sec.toString().padStart(2, '0')
+    return if (h > 0) "$h:$mm:$ss" else "$m:$ss"
 }
 
 @Composable
@@ -545,6 +630,7 @@ private fun upcomingDate(airDate: String?): String? {
 @Composable
 fun DetailScreen(
     base: Poster,
+    resume: ResumeEntry? = null,
     config: AppConfig,
     hub: BackHub,
     library: Library,
@@ -568,6 +654,8 @@ fun DetailScreen(
     var related by remember(base) { mutableStateOf<List<Poster>>(emptyList()) }
     var saga by remember(base) { mutableStateOf<List<Poster>>(emptyList()) }
     val scope = rememberCoroutineScope()
+    // Por dónde se quedó (se mira al abrir la pantalla, para que no cambie la selección mientras se reproduce).
+    val saved = remember(base) { resume ?: library.resumeFor(base) }
 
     LaunchedEffect(base) {
         related = Repo.quiet { Repo.related(base, config.tmdbKey) }.orEmpty()
@@ -581,7 +669,7 @@ fun DetailScreen(
         try {
             val d = Repo.detail(base, config.tmdbKey)
             detail = d
-            if (base.isTv) season = d.seasons.firstOrNull() ?: 1
+            if (base.isTv) season = saved?.season ?: d.seasons.firstOrNull() ?: 1
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -596,7 +684,8 @@ fun DetailScreen(
             try {
                 val list = Repo.episodes(base.id, season, config.tmdbKey)
                 episodes = list
-                selected = list.firstOrNull()
+                val wanted = saved?.takeIf { it.season == season }?.episode
+                selected = list.firstOrNull { it.episode_number == wanted } ?: list.firstOrNull()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -648,8 +737,35 @@ fun DetailScreen(
         }
     }
 
+    /** Por dónde reanudar este episodio o película (0 si no hay nada guardado o se pide empezar de cero). */
+    fun startFor(req: Req): Int {
+        val entry = library.resumeFor(base) ?: return 0
+        if (entry.isNext || entry.season != req.season || entry.episode != req.episode) return 0
+        return if (entry.positionMs > 30_000) (entry.positionMs - 3_000).toInt() else 0
+    }
+
+    var fromStart by remember(base) { mutableStateOf(false) }
+
     fun playOption(option: StreamOption) {
-        message = ExternalPlayer.open(option.url, config.player, base.title, if (base.isTv) config.skipIntroSeconds else 0)
+        val req = panelReq ?: Req(null, null)
+        val episodeInfo = selected?.takeIf { base.isTv }
+        val startMs = if (fromStart) 0 else startFor(req)
+        playing = true
+        scope.launch {
+            // Los tiempos de resumen e introducción de este episodio (si no responden pronto, se sigue sin ellos).
+            var options = PlayOptions(startMs = startMs)
+            if (base.isTv && req.season != null && req.episode != null) {
+                val markers = SkipMarkers.fetch(base.id, req.season, req.episode)
+                options = markers.copy(startMs = startMs)
+                val none = markers.recapEndMs < 0 && markers.introEndMs < 0
+                if (none && config.skipFallback) options = options.copy(fallbackSkipSec = config.skipIntroSeconds)
+            }
+            PlaybackHub.listener = { position, duration ->
+                library.saveProgress(base, req.season, req.episode, episodeInfo?.name.orEmpty(), position, duration)
+            }
+            message = ExternalPlayer.open(option.url, config.player, base.title, options)
+            playing = false
+        }
     }
 
     fun playBest(req: Req) {
@@ -769,16 +885,37 @@ fun DetailScreen(
                     val activeReq = reqFor(selected)
                     val ready = d != null && activeReq != null
                     val inList = library.contains(base)
+                    val resumeEntry = activeReq?.let { r ->
+                        library.resumeFor(base)?.takeIf { !it.isNext && it.season == r.season && it.episode == r.episode && it.positionMs > 30_000 }
+                    }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         BambiButton(
-                            text = if (playing) "Preparando…" else "Reproducir$episodeCode",
+                            text = when {
+                                playing -> "Preparando…"
+                                resumeEntry != null -> "Reanudar$episodeCode · ${formatClock(resumeEntry.positionMs)}"
+                                else -> "Reproducir$episodeCode"
+                            },
                             icon = Glyph.Play,
                             enabled = ready && !playing,
-                            onClick = { activeReq?.let { playBest(it) } },
+                            onClick = {
+                                fromStart = false
+                                activeReq?.let { playBest(it) }
+                            },
                         )
+                        if (resumeEntry != null) {
+                            BambiButton(
+                                text = "Desde el inicio",
+                                icon = Glyph.Play,
+                                enabled = ready && !playing,
+                                onClick = {
+                                    fromStart = true
+                                    activeReq?.let { playBest(it) }
+                                },
+                            )
+                        }
                         BambiButton(
                             text = "Fuentes",
                             icon = Glyph.List,
@@ -824,6 +961,7 @@ fun DetailScreen(
                     playing = playing,
                     onEpisode = { episode ->
                         selected = episode
+                        fromStart = false
                         if (config.autoPlayEpisode) playBest(Req(season, episode.episode_number))
                     },
                 )
