@@ -3,10 +3,19 @@ import Shared
 
 /// Une la interfaz de Kotlin con el reproductor VLC de Swift: Kotlin avisa y aquí se abre la pantalla de vídeo.
 enum VLCBridge {
+    /// El reproductor que está abierto ahora mismo (para mandarle tiempos nuevos desde Kotlin).
+    private static weak var current: VLCPlayerViewController?
+
     static func install() {
         PlayerBridge.shared.openVlc = { link, title, options in
             DispatchQueue.main.async {
                 present(link: link, title: title, plan: PlaybackPlan.parse(options))
+            }
+        }
+        // Kotlin manda tiempos de saltar más ajustados cuando ya sabe cuánto dura el vídeo.
+        PlayerBridge.shared.updatePlan = { json in
+            DispatchQueue.main.async {
+                current?.applyPlan(PlaybackPlan.parse(json))
             }
         }
     }
@@ -18,6 +27,10 @@ enum VLCBridge {
         player.onProgress = { position, duration in
             PlayerBridge.shared.reportProgress(positionMs: Int64(position), durationMs: Int64(duration))
         }
+        player.onDuration = { duration in
+            PlayerBridge.shared.reportDuration(durationMs: Int64(duration))
+        }
+        current = player
         host.present(player, animated: true)
     }
 

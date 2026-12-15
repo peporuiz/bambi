@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -47,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -190,6 +193,8 @@ private fun FeaturedCarousel(items: List<Poster>, auto: Boolean, onOpen: (Poster
     val current = items[index.coerceIn(items.indices)]
     val hover = rememberHover(true) { onOpen(current) }
     val shape = RoundedCornerShape(if (layout.compact) 12.dp else 18.dp)
+    // Deslizar con el dedo: a la izquierda pasa a la siguiente, a la derecha vuelve a la anterior.
+    var drag by remember { mutableFloatStateOf(0f) }
     Box(
         Modifier
             .fillMaxWidth()
@@ -197,10 +202,34 @@ private fun FeaturedCarousel(items: List<Poster>, auto: Boolean, onOpen: (Poster
             .height(layout.heroHeight)
             .clip(shape)
             .then(if (hover.hovered) Modifier.border(3.dp, Color.White, shape) else Modifier)
-            .then(hover.modifier),
+            .then(hover.modifier)
+            .pointerInput(items) {
+                detectHorizontalDragGestures(
+                    onDragStart = { drag = 0f },
+                    onDragEnd = {
+                        if (items.size > 1) {
+                            if (drag < -70f) index = (index + 1) % items.size
+                            if (drag > 70f) index = (index - 1 + items.size) % items.size
+                        }
+                        drag = 0f
+                    },
+                    onDragCancel = { drag = 0f },
+                    onHorizontalDrag = { change, amount ->
+                        change.consume()
+                        drag += amount
+                    },
+                )
+            },
     ) {
-        Crossfade(targetState = current, animationSpec = tween(500), label = "featured") { featured ->
-            FeaturedSlide(featured, layout.compact)
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                translationX = drag * 0.4f
+                alpha = 1f - (kotlin.math.abs(drag) / 900f).coerceIn(0f, 0.35f)
+            },
+        ) {
+            Crossfade(targetState = current, animationSpec = tween(500), label = "featured") { featured ->
+                FeaturedSlide(featured, layout.compact)
+            }
         }
         if (items.size > 1) {
             Row(
@@ -648,6 +677,8 @@ fun DetailScreen(
     var message by remember(base) { mutableStateOf<String?>(null) }
     var busy by remember(base) { mutableStateOf(false) }
     var playing by remember(base) { mutableStateOf(false) }
+    // Mientras se abre el reproductor (tiempos de saltar, etc.) los botones de reproducir quedan bloqueados.
+    var launching by remember(base) { mutableStateOf(false) }
     var sourcesError by remember(base) { mutableStateOf<String?>(null) }
     var panelReq by remember(base) { mutableStateOf<Req?>(null) }
     val loaded = remember(base) { mutableStateMapOf<Req, List<StreamOption>>() }
@@ -693,6 +724,15 @@ fun DetailScreen(
             }
         }
     }
+    // Descarga por adelantado los tiempos de resumen e introducción del episodio elegido y del siguiente,
+    // para que al pulsar Reproducir ya estén (la primera conexión a veces tarda).
+    val selectedEpisode = selected?.episode_number
+    LaunchedEffect(base, season, selectedEpisode) {
+        if (base.isTv && selectedEpisode != null) {
+            SkipMarkers.fetch(base.id, season, selectedEpisode, timeoutMs = 8_000)
+            SkipMarkers.fetch(base.id, season, selectedEpisode + 1, timeoutMs = 8_000)
+        }
+    }
     DisposableEffect(panelOpen) {
         hub.handler = if (panelOpen) ({ panelOpen = false; true }) else null
         onDispose { hub.handler = null }
@@ -724,7 +764,7 @@ fun DetailScreen(
             busy = true
             sourcesError = null
             try {
-                val list = Repo.streams(imdb, req.season, req.episode, config.debridService, config.debridToken)
+                val list = Repo.streams(imdb, req.season, req.episode, config.debridService, config.debridToken, config.spanishFirst || config.spanishOnly)
                 loaded[req] = list
                 then(list)
             } catch (e: CancellationException) {
@@ -748,23 +788,61 @@ fun DetailScreen(
 
     fun playOption(option: StreamOption) {
         val req = panelReq ?: Req(null, null)
-        val episodeInfo = selected?.takeIf { base.isTv }
+        val episodeInfo = episodes?.firstOrNull { it.episode_number == req.episode }?.takeIf { base.isTv }
         val startMs = if (fromStart) 0 else startFor(req)
-        playing = true
+        launching = true
+        library.played(base)
         scope.launch {
+            val label = if (base.isTv && req.season != null && req.episode != null) {
+                "T${req.season} · E${req.episode}" + (episodeInfo?.name?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
+            } else {
+                ""
+            }
+            var options = PlayOptions(
+                startMs = startMs,
+                subtitle = label,
+                audioLang = config.audioLang,
+                subsFallback = config.subsFallback,
+                redButtons = config.redButtons,
+            )
             // Los tiempos de resumen e introducción de este episodio (si no responden pronto, se sigue sin ellos).
-            var options = PlayOptions(startMs = startMs)
             if (base.isTv && req.season != null && req.episode != null) {
                 val markers = SkipMarkers.fetch(base.id, req.season, req.episode)
-                options = markers.copy(startMs = startMs)
+                options = options.copy(
+                    recapStartMs = markers.recapStartMs,
+                    recapEndMs = markers.recapEndMs,
+                    introStartMs = markers.introStartMs,
+                    introEndMs = markers.introEndMs,
+                )
                 val none = markers.recapEndMs < 0 && markers.introEndMs < 0
                 if (none && config.skipFallback) options = options.copy(fallbackSkipSec = config.skipIntroSeconds)
             }
             PlaybackHub.listener = { position, duration ->
                 library.saveProgress(base, req.season, req.episode, episodeInfo?.name.orEmpty(), position, duration)
             }
+            // Cuando el reproductor sabe cuánto dura el vídeo, se piden los tiempos ajustados a esa versión
+            // (cada release dura un poco distinto) y se le mandan al reproductor.
+            val sent = options
+            PlaybackHub.onDuration = { duration ->
+                if (base.isTv && req.season != null && req.episode != null) {
+                    scope.launch {
+                        val refined = SkipMarkers.fetch(base.id, req.season, req.episode, durationMs = duration, timeoutMs = 6_000)
+                        val hasData = refined.recapEndMs >= 0 || refined.introEndMs >= 0
+                        if (hasData) {
+                            val updated = sent.copy(
+                                recapStartMs = refined.recapStartMs,
+                                recapEndMs = refined.recapEndMs,
+                                introStartMs = refined.introStartMs,
+                                introEndMs = refined.introEndMs,
+                                fallbackSkipSec = 0,
+                            )
+                            PlaybackHub.sendPlan?.invoke(optionsToJson(updated))
+                        }
+                    }
+                }
+            }
             message = ExternalPlayer.open(option.url, config.player, base.title, options)
-            playing = false
+            launching = false
         }
     }
 
@@ -777,7 +855,6 @@ fun DetailScreen(
             if (best == null) {
                 message = if (list.isNotEmpty()) "Tus exclusiones de Ajustes ocultan todas las fuentes." else "No hay fuentes para este título."
             } else {
-                library.played(base)
                 playOption(best)
             }
         }
@@ -894,12 +971,12 @@ fun DetailScreen(
                     ) {
                         BambiButton(
                             text = when {
-                                playing -> "Preparando…"
+                                playing || launching -> "Preparando…"
                                 resumeEntry != null -> "Reanudar$episodeCode · ${formatClock(resumeEntry.positionMs)}"
                                 else -> "Reproducir$episodeCode"
                             },
                             icon = Glyph.Play,
-                            enabled = ready && !playing,
+                            enabled = ready && !playing && !launching,
                             onClick = {
                                 fromStart = false
                                 activeReq?.let { playBest(it) }
@@ -909,7 +986,7 @@ fun DetailScreen(
                             BambiButton(
                                 text = "Desde el inicio",
                                 icon = Glyph.Play,
-                                enabled = ready && !playing,
+                                enabled = ready && !playing && !launching,
                                 onClick = {
                                     fromStart = true
                                     activeReq?.let { playBest(it) }
@@ -1296,7 +1373,11 @@ private fun SourceRow(option: StreamOption, onCopy: () -> Unit, onClick: () -> U
                     Spacer(Modifier.width(8.dp))
                 }
                 Text(
-                    text = listOfNotNull(option.size.ifBlank { null }, if (option.spanish) "ES" else null).joinToString(" · "),
+                    text = listOfNotNull(
+                        option.size.ifBlank { null },
+                        option.lang.badge.ifBlank { null },
+                        option.provider.ifBlank { null },
+                    ).joinToString(" · "),
                     color = fg,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                     maxLines = 1,

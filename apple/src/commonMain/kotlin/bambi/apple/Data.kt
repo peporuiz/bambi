@@ -62,6 +62,63 @@ data class PersonInfo(
     val shows: List<Poster>,
 )
 
+/** Qué se oye en una fuente, deducido del título que da Torrentio. */
+enum class SourceLang(val badge: String) {
+    CASTELLANO("ES"),
+    LATINO("LAT"),
+
+    /** Solo subtítulos en español (el audio no está en español). */
+    SUBS("SUBS"),
+    OTHER(""),
+}
+
+private val ES_FLAG = "\uD83C\uDDEA\uD83C\uDDF8"
+private val LATAM_FLAGS = listOf("\uD83C\uDDF2\uD83C\uDDFD", "\uD83C\uDDE6\uD83C\uDDF7", "\uD83C\uDDE8\uD83C\uDDF4", "\uD83C\uDDE8\uD83C\uDDF1")
+private val SUB_PHRASES = Regex(
+    "((es|spa|esp|spanish|espa(ñ|n)ol|castellano|latino)[ ._-]*subs?|multi[ ._-]*subs?|subs?[ ._-]*(es|spa|esp|spanish|espa(ñ|n)ol|castellano|latino)?|subtitulad[oa]s?|subtitles?|vose|vos)",
+    RegexOption.IGNORE_CASE,
+)
+private val CASTELLANO_WORDS = Regex(
+    "(^|[^a-z])(castellano|castilian|espa(ñ|n)ol|spanish|spa|esp|es-en|es-es|iberico)([^a-z]|$)",
+    RegexOption.IGNORE_CASE,
+)
+private val LATINO_WORDS = Regex("(^|[^a-z])(latino|latin|lat|es-419|es-mx)([^a-z]|$)", RegexOption.IGNORE_CASE)
+
+/**
+ * Deduce el idioma del audio. Las banderas de Torrentio no bastan: una release con muchas banderas suele traer
+ * solo subtítulos en muchos idiomas y el audio original en inglés. Por eso:
+ *  - un buscador español (MejorTorrent, Wolfmax4k) o la palabra "Castellano" en el nombre cuentan como audio en castellano;
+ *  - la bandera de España solo vale si hay pocas banderas (versión doblada o dual);
+ *  - lo que viene detrás de "Subs" no cuenta como audio.
+ */
+fun classifyLanguage(name: String, title: String): Pair<SourceLang, String> {
+    val lines = title.lines()
+    val release = lines.firstOrNull().orEmpty()
+    val providerLine = lines.firstOrNull { it.contains("\u2699") }.orEmpty()
+    val provider = providerLine.substringAfter("\u2699", "").replace("\uFE0F", "").trim()
+    val flagLine = lines.lastOrNull { it.contains("\uD83C") }.orEmpty()
+    val audioText = release.replace(SUB_PHRASES, " ").lowercase()
+    val hadSubs = SUB_PHRASES.containsMatchIn(release)
+
+    val spanishTracker = provider.equals("MejorTorrent", true) || provider.equals("Wolfmax4k", true)
+    val castellanoWord = CASTELLANO_WORDS.containsMatchIn(audioText)
+    // Cada bandera son dos símbolos especiales seguidos, de ahí la división entre 2.
+    val flags = flagLine.count { it == '\uD83C' } / 2
+    val esFlag = flagLine.contains(ES_FLAG)
+    val latinoMark = LATINO_WORDS.containsMatchIn(audioText) || LATAM_FLAGS.any { flagLine.contains(it) } ||
+        provider.equals("Cinecalidad", true)
+
+    val lang = when {
+        castellanoWord -> SourceLang.CASTELLANO
+        spanishTracker -> SourceLang.CASTELLANO
+        esFlag && flags in 1..3 && !hadSubs -> SourceLang.CASTELLANO
+        latinoMark -> SourceLang.LATINO
+        esFlag || CASTELLANO_WORDS.containsMatchIn(release.lowercase()) -> SourceLang.SUBS
+        else -> SourceLang.OTHER
+    }
+    return lang to provider
+}
+
 /** Una fuente de vídeo ya lista para reproducir (enlace directo del servicio debrid vía Torrentio). */
 data class StreamOption(
     val name: String,
@@ -76,8 +133,14 @@ data class StreamOption(
     val size: String = "",
     val sizeGb: Double? = null,
     val seeds: Int? = null,
-    val spanish: Boolean = false,
+    /** Idioma del audio según lo que se deduce del título (ver [classifyLanguage]). */
+    val lang: SourceLang = SourceLang.OTHER,
+    /** Buscador de donde sale la fuente (MejorTorrent, Wolfmax4k, EXT…). */
+    val provider: String = "",
 ) {
+    /** Audio en castellano (lo único que cuenta para "Solo castellano" y "Castellano primero"). */
+    val spanish: Boolean get() = lang == SourceLang.CASTELLANO
+
     val qualityLabel: String get() = if (quality == Quality.UNKNOWN) "" else quality.label
 }
 
@@ -411,11 +474,19 @@ object Repo {
      * Fuentes para un título. Torrentio, con la clave de Real-Debrid en la ruta, devuelve enlaces
      * que Real-Debrid convierte en descarga directa; basta con pasárselos a un reproductor.
      */
-    suspend fun streams(imdbId: String, season: Int?, episode: Int?, debridService: String, debridToken: String): List<StreamOption> {
+    suspend fun streams(
+        imdbId: String,
+        season: Int?,
+        episode: Int?,
+        debridService: String,
+        debridToken: String,
+        spanishBoost: Boolean = false,
+    ): List<StreamOption> {
         val type = if (season != null && episode != null) "series" else "movie"
         val id = if (type == "series") "$imdbId:$season:$episode" else imdbId
         val service = Debrid.of(debridService).id
-        val config = service + "=" + encodeUrl(debridToken)
+        // "language=spanish" hace que Torrentio ponga primero las versiones en español (MejorTorrent, Wolfmax4k…).
+        val config = (if (spanishBoost) "language=spanish|" else "") + service + "=" + encodeUrl(debridToken)
         val response = Net.torrentio.streamsWithConfig(config, type, id)
         return response.streams
             .filter { !it.url.isNullOrBlank() }
@@ -433,15 +504,9 @@ object Repo {
         return digits.toIntOrNull()
     }
 
-    private fun isSpanish(title: String): Boolean {
-        val t = title.lowercase()
-        return t.contains("\uD83C\uDDEA\uD83C\uDDF8") || t.contains("castellano") || t.contains("español") ||
-            t.contains("espanol") || t.contains("spanish") || t.contains("latino") ||
-            Regex("(^|[^a-z])spa([^a-z]|$)").containsMatchIn(t)
-    }
-
     private fun parseStream(name: String, title: String, url: String): StreamOption {
         val text = "$name $title"
+        val (lang, provider) = classifyLanguage(name, title)
         val sizeMatch = SIZE_REGEX.find(title)
         val sizeGb = sizeMatch?.let { m ->
             val value = m.groupValues[1].replace(',', '.').toDoubleOrNull() ?: 0.0
@@ -459,7 +524,8 @@ object Repo {
             size = sizeMatch?.let { it.groupValues[1].replace(',', '.') + " " + it.groupValues[2].uppercase() }.orEmpty(),
             sizeGb = sizeGb,
             seeds = seedsOf(title),
-            spanish = isSpanish(title),
+            lang = lang,
+            provider = provider,
         )
     }
 

@@ -2,6 +2,8 @@ package bambi.apple
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +37,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
@@ -150,12 +155,47 @@ fun BambiApp(state: AppState) {
     }
 }
 
+/**
+ * Deslizar desde el borde izquierdo hacia la derecha para volver, como en el resto de apps del iPhone.
+ * Se mira antes que las listas de dentro (así una fila de pósteres no se "come" el gesto).
+ */
+private fun Modifier.edgeSwipeBack(enabled: Boolean, onBack: () -> Unit): Modifier =
+    if (!enabled) {
+        this
+    } else {
+        pointerInput(onBack) {
+            val edge = 28.dp.toPx()
+            val trigger = 80.dp.toPx()
+            val grab = 10.dp.toPx()
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (down.position.x > edge) return@awaitEachGesture
+                var total = 0f
+                var fired = false
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) break
+                    total += change.positionChange().x
+                    if (total > grab) change.consume()
+                    if (!fired && total > trigger) {
+                        fired = true
+                        onBack()
+                    }
+                }
+            }
+        }
+    }
+
 @Composable
 private fun AppContent(state: AppState) {
     val layout = appLayout()
     Surface(
         // En horizontal los iPhone tienen muesca a los lados: se deja libre.
-        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+        Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .edgeSwipeBack(state.stack.size > 1) { state.back() },
         color = AppColors.Background,
     ) {
         val top = state.stack.last()

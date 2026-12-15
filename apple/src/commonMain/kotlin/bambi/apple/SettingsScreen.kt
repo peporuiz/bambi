@@ -250,6 +250,27 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                     onSelect = { onChange(config.copy(skipIntroSeconds = it)) },
                 )
                 Spacer(Modifier.height(10.dp))
+                Label("Audio al empezar")
+                Choice(
+                    options = listOf("Castellano" to "es", "El del vídeo" to "orig"),
+                    selected = config.audioLang,
+                    onSelect = { onChange(config.copy(audioLang = it)) },
+                )
+                Caption("Con «Castellano», el reproductor busca solo la pista de audio en castellano nada más empezar. Muchas fuentes se anuncian en español pero traen el audio original: así se corrige.")
+                Spacer(Modifier.height(10.dp))
+                ToggleRow(
+                    "Subtítulos si no hay castellano",
+                    "Si el vídeo no trae audio en castellano, activa los subtítulos en español.",
+                    config.subsFallback,
+                ) { onChange(config.copy(subsFallback = it)) }
+                Spacer(Modifier.height(10.dp))
+                Label("Botones del reproductor")
+                Choice(
+                    options = listOf("Rojos" to true, "Blancos" to false),
+                    selected = config.redButtons,
+                    onSelect = { onChange(config.copy(redButtons = it)) },
+                )
+                Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     "Reproducir al pulsar un episodio",
                     "Si lo desactivas, pulsar un episodio solo lo selecciona y reproduces con el botón.",
@@ -270,7 +291,7 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                 ToggleRow("Castellano primero", "Pone antes las fuentes con audio en castellano.", config.spanishFirst) {
                     onChange(config.copy(spanishFirst = it))
                 }
-                ToggleRow("Solo castellano", "Oculta las fuentes que no estén en castellano.", config.spanishOnly) {
+                ToggleRow("Solo castellano", "Oculta las fuentes cuyo audio no esté en castellano (las que solo traen subtítulos en español también se ocultan).", config.spanishOnly) {
                     onChange(config.copy(spanishOnly = it))
                 }
                 ToggleRow("Solo fuentes en caché", "Enseña solo las que tu servicio ya tiene listas (⚡), para empezar al instante.", config.onlyCached) {

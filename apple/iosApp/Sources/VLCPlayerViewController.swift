@@ -8,12 +8,17 @@ import VLCKit
 
 private let netflixRed = UIColor(red: 229 / 255, green: 9 / 255, blue: 20 / 255, alpha: 1)
 
-/// Lo que Kotlin le cuenta al reproductor además del enlace: por dónde empezar y cuándo salen el resumen y la introducción.
+/// Lo que Kotlin le cuenta al reproductor además del enlace: por dónde empezar, cuándo salen el resumen y la
+/// introducción, y qué idioma de audio prefiere el usuario.
 struct PlaybackPlan {
     var startMs = 0
     var recap: (start: Int, end: Int)?
     var intro: (start: Int, end: Int)?
     var fallbackSkipSec = 0
+    var subtitle = ""
+    var audioLang = "es"
+    var subsFallback = true
+    var redButtons = true
 
     /// Lee el JSON que prepara Kotlin (`PlayOptions`). Las claves que falten son "sin dato".
     static func parse(_ json: String) -> PlaybackPlan {
@@ -33,6 +38,10 @@ struct PlaybackPlan {
         let introEnd = number("introEndMs", -1)
         if introStart >= 0, introEnd > introStart { plan.intro = (introStart, introEnd) }
         plan.fallbackSkipSec = max(0, number("fallbackSkipSec", 0))
+        plan.subtitle = (object["subtitle"] as? String) ?? ""
+        plan.audioLang = (object["audioLang"] as? String) ?? "es"
+        plan.subsFallback = (object["subsFallback"] as? NSNumber)?.boolValue ?? true
+        plan.redButtons = (object["redButtons"] as? NSNumber)?.boolValue ?? true
         return plan
     }
 }
@@ -100,51 +109,79 @@ final class RedSpinnerView: UIView {
     }
 }
 
+/// Degradado negro que se funde con la imagen (arriba y abajo), como las barras de Netflix.
+private final class GradientView: UIView {
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+
+    init(fromTop: Bool) {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        let gradient = layer as! CAGradientLayer
+        gradient.colors = [UIColor.black.withAlphaComponent(0.85).cgColor, UIColor.clear.cgColor]
+        gradient.startPoint = CGPoint(x: 0.5, y: fromTop ? 0 : 1)
+        gradient.endPoint = CGPoint(x: 0.5, y: fromTop ? 1 : 0)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) no se usa")
+    }
+}
+
 /// Un botón flotante de saltar (resumen o introducción) con su ventana de tiempo y su cuenta atrás para desaparecer.
 private final class SkipSlot {
     let button: UIButton
-    let startMs: Int
-    let endMs: Int
+    var startMs = -1
+    var endMs = -1
     /// Con valor, el botón salta esos segundos en vez de ir al final del tramo (cuando no hay datos de la serie).
-    let fixedJumpSec: Int?
+    var fixedJumpSec: Int?
     var dismissed = false
     var visible = false
     var visibleTicks = 0
 
-    init(button: UIButton, startMs: Int, endMs: Int, fixedJumpSec: Int? = nil) {
+    init(button: UIButton) {
         self.button = button
-        self.startMs = startMs
-        self.endMs = endMs
-        self.fixedJumpSec = fixedJumpSec
     }
+
+    var hasData: Bool { startMs >= 0 && endMs > startMs }
 }
 
 /// Reproductor de vídeo integrado en Bambi (motor VLC): abre MKV, MP4, subtítulos y varias pistas de audio.
-final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
+/// Los controles son propios (no los de VLC), con el aspecto de Netflix.
+final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestureRecognizerDelegate {
     private let url: URL
     private let titleText: String
-    private let plan: PlaybackPlan
+    private var plan: PlaybackPlan
     private let player = VLCMediaPlayer()
     private let media: VLCMedia
 
     /// Kotlin se entera de por dónde va el vídeo (posición y duración en milisegundos).
     var onProgress: ((Int, Int) -> Void)?
+    /// Kotlin se entera de cuánto dura el vídeo para afinar los tiempos de saltar.
+    var onDuration: ((Int) -> Void)?
 
     private let videoView = UIView()
     private let controls = UIView()
     private let spinner = RedSpinnerView()
     private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
     private let closeButton = UIButton(type: .system)
     private let playButton = UIButton(type: .system)
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
-    private let audioButton = UIButton(type: .system)
-    private let subsButton = UIButton(type: .system)
+    private let centerStack = UIStackView()
+    private var speedButton = UIButton(type: .system)
+    private var tracksButton = UIButton(type: .system)
     private let slider = UISlider()
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
     private let skipStack = UIStackView()
-    private var skipSlots: [SkipSlot] = []
+    private let toastContainer = UIView()
+    private let toastLabel = UILabel()
+    private var toastWork: DispatchWorkItem?
+
+    private var recapSlot: SkipSlot!
+    private var introSlot: SkipSlot!
+    private var fixedSlot: SkipSlot!
 
     private var timer: Timer?
     private var hideWork: DispatchWorkItem?
@@ -156,9 +193,16 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     private var tick = 0
     private var resumeApplied = false
     private var seekTries = 0
+    private var durationReported = false
+    private var tracksChosen = false
+    private var tracksTries = 0
+    private var speedLabel = "1×"
 
     /// Cuántas pasadas del reloj (0,5 s cada una) se queda un botón de saltar si no se pulsa: 10 segundos.
     private let skipVisibleTicks = 20
+
+    /// Color de los iconos grandes: rojo o blanco, según Ajustes.
+    private var accent: UIColor { plan.redButtons ? netflixRed : .white }
 
     init(url: URL, title: String, plan: PlaybackPlan) {
         self.url = url
@@ -198,9 +242,18 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
         buildControls()
         buildSkipButtons()
+        buildToast()
+        applyPlan(plan)
 
-        let tap = UITapGestureRecognizer(target: self, action: #selector(toggleControls))
-        videoView.addGestureRecognizer(tap)
+        // Un toque muestra u oculta los controles; doble toque a un lado salta 10 s hacia ese lado.
+        let single = UITapGestureRecognizer(target: self, action: #selector(toggleControls))
+        let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
+        double.numberOfTapsRequired = 2
+        single.require(toFail: double)
+        single.delegate = self
+        double.delegate = self
+        view.addGestureRecognizer(single)
+        view.addGestureRecognizer(double)
 
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -210,10 +263,15 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         player.media = media
     }
 
+    /// Los toques sobre botones y la barra son de ellos, no de los gestos de la pantalla.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        !(touch.view is UIControl)
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         UIApplication.shared.isIdleTimerDisabled = true
-        spinner.startAnimating()
+        setLoading(true)
         player.play()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -230,14 +288,14 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         player.stop()
     }
 
-    // MARK: - Controles (estilo Netflix: iconos rojos)
+    // MARK: - Controles (estilo Netflix)
 
-    private func symbol(_ name: String, size: CGFloat = 26) -> UIImage? {
-        UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: .bold))
+    private func symbol(_ name: String, size: CGFloat, weight: UIImage.SymbolWeight = .bold) -> UIImage? {
+        UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: weight))
     }
 
     private func styleBig(_ button: UIButton) {
-        button.tintColor = netflixRed
+        button.tintColor = accent
         button.layer.shadowColor = UIColor.black.cgColor
         button.layer.shadowOpacity = 0.55
         button.layer.shadowRadius = 8
@@ -252,9 +310,27 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
     }
 
+    /// Botón de texto con icono, como la fila inferior de Netflix ("Velocidad", "Audio y subtítulos").
+    private func actionButton(title: String, icon: String) -> UIButton {
+        var config = UIButton.Configuration.plain()
+        config.title = title
+        config.image = symbol(icon, size: 19, weight: .semibold)
+        config.imagePadding = 8
+        config.baseForegroundColor = .white
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var updated = attributes
+            updated.font = UIFont.systemFont(ofSize: 15, weight: .bold)
+            return updated
+        }
+        let button = UIButton(configuration: config)
+        button.showsMenuAsPrimaryAction = true
+        return button
+    }
+
     private func buildControls() {
         controls.translatesAutoresizingMaskIntoConstraints = false
-        controls.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        controls.backgroundColor = .clear
         view.addSubview(controls)
         NSLayoutConstraint.activate([
             controls.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -263,61 +339,62 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
             controls.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
 
-        // Arriba: cerrar, título, audio y subtítulos.
-        closeButton.setImage(symbol("xmark"), for: .normal)
+        // Degradados arriba y abajo en lugar de oscurecer todo el vídeo.
+        let topShade = GradientView(fromTop: true)
+        let bottomShade = GradientView(fromTop: false)
+        for shade in [topShade, bottomShade] {
+            shade.translatesAutoresizingMaskIntoConstraints = false
+            controls.addSubview(shade)
+        }
+
+        // Arriba: flecha para volver, título en negrita y, debajo, temporada y episodio.
+        closeButton.setImage(symbol("arrow.left", size: 24), for: .normal)
         closeButton.tintColor = .white
         closeButton.addTarget(self, action: #selector(closePlayer), for: .touchUpInside)
 
         titleLabel.text = titleText
         titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 19, weight: .heavy)
         titleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.text = plan.subtitle
+        subtitleLabel.textColor = UIColor.white.withAlphaComponent(0.7)
+        subtitleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.isHidden = plan.subtitle.isEmpty
 
-        audioButton.setImage(symbol("speaker.wave.2.fill"), for: .normal)
-        audioButton.tintColor = .white
-        audioButton.showsMenuAsPrimaryAction = true
-        audioButton.menu = UIMenu(children: [
-            UIDeferredMenuElement.uncached { [weak self] completion in
-                completion(self?.audioActions() ?? [])
-            },
-        ])
+        let titles = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
+        titles.axis = .vertical
+        titles.spacing = 2
 
-        subsButton.setImage(symbol("captions.bubble.fill"), for: .normal)
-        subsButton.tintColor = .white
-        subsButton.showsMenuAsPrimaryAction = true
-        subsButton.menu = UIMenu(children: [
-            UIDeferredMenuElement.uncached { [weak self] completion in
-                completion(self?.subtitleActions() ?? [])
-            },
-        ])
-
-        let top = UIStackView(arrangedSubviews: [closeButton, titleLabel, UIView(), audioButton, subsButton])
+        let top = UIStackView(arrangedSubviews: [closeButton, titles, UIView()])
         top.axis = .horizontal
         top.alignment = .center
-        top.spacing = 22
+        top.spacing = 18
         top.translatesAutoresizingMaskIntoConstraints = false
         controls.addSubview(top)
 
-        // Centro: -10 s, reproducir/pausa, +10 s, todo en rojo y más grande.
-        backButton.setImage(symbol("gobackward.10", size: 46), for: .normal)
+        // Centro: -10 s, reproducir/pausa, +10 s (se esconden mientras carga, para no pisar la rueda).
+        backButton.setImage(symbol("gobackward.10", size: 42), for: .normal)
         backButton.addTarget(self, action: #selector(back10), for: .touchUpInside)
-        playButton.setImage(symbol("pause.fill", size: 66), for: .normal)
+        playButton.setImage(symbol("pause.fill", size: 62), for: .normal)
         playButton.addTarget(self, action: #selector(togglePlay), for: .touchUpInside)
-        forwardButton.setImage(symbol("goforward.10", size: 46), for: .normal)
+        forwardButton.setImage(symbol("goforward.10", size: 42), for: .normal)
         forwardButton.addTarget(self, action: #selector(forward10), for: .touchUpInside)
         for button in [backButton, playButton, forwardButton] { styleBig(button) }
 
-        let center = UIStackView(arrangedSubviews: [backButton, playButton, forwardButton])
-        center.axis = .horizontal
-        center.alignment = .center
-        center.spacing = 64
-        center.translatesAutoresizingMaskIntoConstraints = false
-        controls.addSubview(center)
+        centerStack.addArrangedSubview(backButton)
+        centerStack.addArrangedSubview(playButton)
+        centerStack.addArrangedSubview(forwardButton)
+        centerStack.axis = .horizontal
+        centerStack.alignment = .center
+        centerStack.spacing = 60
+        centerStack.translatesAutoresizingMaskIntoConstraints = false
+        controls.addSubview(centerStack)
 
-        // Abajo: tiempo, barra roja y tiempo restante.
+        // Abajo: barra roja con el tiempo, y debajo la fila de botones con texto.
         for label in [elapsedLabel, remainingLabel] {
             label.textColor = .white
-            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+            label.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
             label.text = "--:--"
         }
         elapsedLabel.textAlignment = .left
@@ -329,12 +406,38 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         slider.addTarget(self, action: #selector(scrubChanged), for: .valueChanged)
         slider.addTarget(self, action: #selector(scrubEnded), for: [.touchUpInside, .touchUpOutside, .touchCancel])
 
-        elapsedLabel.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        remainingLabel.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        let bottom = UIStackView(arrangedSubviews: [elapsedLabel, slider, remainingLabel])
-        bottom.axis = .horizontal
-        bottom.alignment = .center
-        bottom.spacing = 10
+        elapsedLabel.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        remainingLabel.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        let progress = UIStackView(arrangedSubviews: [elapsedLabel, slider, remainingLabel])
+        progress.axis = .horizontal
+        progress.alignment = .center
+        progress.spacing = 10
+
+        speedButton = actionButton(title: "Velocidad (1×)", icon: "speedometer")
+        speedButton.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] completion in
+                completion(self?.speedActions() ?? [])
+            },
+        ])
+        tracksButton = actionButton(title: "Audio y subtítulos", icon: "captions.bubble")
+        tracksButton.menu = UIMenu(children: [
+            UIDeferredMenuElement.uncached { [weak self] completion in
+                completion(self?.trackMenus() ?? [])
+            },
+        ])
+        // Los dos botones quedan centrados: un hueco flexible de igual tamaño a cada lado.
+        let leftGap = UIView()
+        let rightGap = UIView()
+        let actions = UIStackView(arrangedSubviews: [leftGap, speedButton, tracksButton, rightGap])
+        actions.axis = .horizontal
+        actions.alignment = .center
+        actions.spacing = 28
+        leftGap.widthAnchor.constraint(equalTo: rightGap.widthAnchor).isActive = true
+
+        let bottom = UIStackView(arrangedSubviews: [progress, actions])
+        bottom.axis = .vertical
+        bottom.alignment = .fill
+        bottom.spacing = 6
         bottom.translatesAutoresizingMaskIntoConstraints = false
         controls.addSubview(bottom)
 
@@ -349,21 +452,82 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
         let guide = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
+            topShade.topAnchor.constraint(equalTo: controls.topAnchor),
+            topShade.leadingAnchor.constraint(equalTo: controls.leadingAnchor),
+            topShade.trailingAnchor.constraint(equalTo: controls.trailingAnchor),
+            topShade.heightAnchor.constraint(equalToConstant: 150),
+            bottomShade.bottomAnchor.constraint(equalTo: controls.bottomAnchor),
+            bottomShade.leadingAnchor.constraint(equalTo: controls.leadingAnchor),
+            bottomShade.trailingAnchor.constraint(equalTo: controls.trailingAnchor),
+            bottomShade.heightAnchor.constraint(equalToConstant: 230),
             skipStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
-            skipStack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -84),
+            skipStack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -112),
             top.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
             top.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
             top.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
-            center.centerXAnchor.constraint(equalTo: controls.centerXAnchor),
-            center.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+            centerStack.centerXAnchor.constraint(equalTo: controls.centerXAnchor),
+            centerStack.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
             bottom.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
             bottom.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
-            bottom.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -16),
+            bottom.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -10),
             spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             spinner.widthAnchor.constraint(equalToConstant: 72),
             spinner.heightAnchor.constraint(equalToConstant: 72),
         ])
+    }
+
+    /// Mientras el vídeo carga se enseña solo la rueda roja en el centro; los botones grandes vuelven al empezar.
+    private func setLoading(_ loading: Bool) {
+        if loading {
+            spinner.startAnimating()
+        } else {
+            spinner.stopAnimating()
+        }
+        UIView.animate(withDuration: 0.15) {
+            self.centerStack.alpha = loading ? 0 : 1
+        }
+        centerStack.isUserInteractionEnabled = !loading
+    }
+
+    // MARK: - Avisos breves
+
+    private func buildToast() {
+        toastContainer.translatesAutoresizingMaskIntoConstraints = false
+        toastContainer.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+        toastContainer.layer.cornerRadius = 18
+        toastContainer.layer.borderWidth = 1
+        toastContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.25).cgColor
+        toastContainer.alpha = 0
+        toastContainer.isUserInteractionEnabled = false
+        toastLabel.translatesAutoresizingMaskIntoConstraints = false
+        toastLabel.textColor = .white
+        toastLabel.font = .systemFont(ofSize: 14, weight: .bold)
+        toastLabel.textAlignment = .center
+        toastLabel.numberOfLines = 2
+        toastContainer.addSubview(toastLabel)
+        view.addSubview(toastContainer)
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            toastLabel.topAnchor.constraint(equalTo: toastContainer.topAnchor, constant: 9),
+            toastLabel.bottomAnchor.constraint(equalTo: toastContainer.bottomAnchor, constant: -9),
+            toastLabel.leadingAnchor.constraint(equalTo: toastContainer.leadingAnchor, constant: 16),
+            toastLabel.trailingAnchor.constraint(equalTo: toastContainer.trailingAnchor, constant: -16),
+            toastContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            toastContainer.topAnchor.constraint(equalTo: guide.topAnchor, constant: 70),
+            toastContainer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.8),
+        ])
+    }
+
+    private func toast(_ text: String, seconds: Double = 3.5) {
+        toastWork?.cancel()
+        toastLabel.text = text
+        UIView.animate(withDuration: 0.2) { self.toastContainer.alpha = 1 }
+        let work = DispatchWorkItem { [weak self] in
+            UIView.animate(withDuration: 0.3) { self?.toastContainer.alpha = 0 }
+        }
+        toastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     // MARK: - Botones de saltar resumen / introducción
@@ -379,6 +543,11 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         config.background.strokeColor = UIColor.white.withAlphaComponent(0.9)
         config.background.strokeWidth = 1.5
         config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 18, bottom: 12, trailing: 18)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var updated = attributes
+            updated.font = UIFont.systemFont(ofSize: 15, weight: .bold)
+            return updated
+        }
         let button = UIButton(configuration: config)
         button.alpha = 0
         button.isHidden = true
@@ -387,24 +556,37 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     private func buildSkipButtons() {
-        if let recap = plan.recap {
-            let button = makeSkipButton(title: "Saltar resumen")
-            skipSlots.append(SkipSlot(button: button, startMs: recap.start, endMs: recap.end))
+        recapSlot = SkipSlot(button: makeSkipButton(title: "Saltar resumen"))
+        introSlot = SkipSlot(button: makeSkipButton(title: "Saltar introducción"))
+        fixedSlot = SkipSlot(button: makeSkipButton(title: "Saltar introducción"))
+        for slot in [recapSlot!, introSlot!, fixedSlot!] { skipStack.addArrangedSubview(slot.button) }
+    }
+
+    /// Aplica los tiempos de saltar (al abrir, y otra vez si Kotlin manda unos más ajustados a esta versión del vídeo).
+    func applyPlan(_ newPlan: PlaybackPlan) {
+        plan = newPlan
+        if let recap = newPlan.recap {
+            recapSlot.startMs = recap.start
+            recapSlot.endMs = recap.end
         }
-        if let intro = plan.intro {
-            let button = makeSkipButton(title: "Saltar introducción")
-            skipSlots.append(SkipSlot(button: button, startMs: intro.start, endMs: intro.end))
-        } else if plan.recap == nil && plan.fallbackSkipSec > 0 {
-            // Sin datos de la serie: salto fijo, solo si Jose lo activó en Ajustes.
-            let button = makeSkipButton(title: "Saltar introducción")
-            skipSlots.append(SkipSlot(button: button, startMs: 5_000, endMs: 3_600_000, fixedJumpSec: plan.fallbackSkipSec))
+        if let intro = newPlan.intro {
+            introSlot.startMs = intro.start
+            introSlot.endMs = intro.end
         }
-        for slot in skipSlots { skipStack.addArrangedSubview(slot.button) }
+        if newPlan.recap == nil && newPlan.intro == nil && newPlan.fallbackSkipSec > 0 {
+            // Sin datos de la serie: salto fijo, solo si el usuario lo activó en Ajustes.
+            fixedSlot.startMs = 5_000
+            fixedSlot.endMs = 3_600_000
+            fixedSlot.fixedJumpSec = newPlan.fallbackSkipSec
+        } else {
+            fixedSlot.startMs = -1
+            fixedSlot.endMs = -1
+        }
     }
 
     /// Cada medio segundo: enseña el botón cuando empieza su tramo, y lo quita al pulsarlo, al acabar el tramo o a los 10 s.
     private func updateSkipButtons(elapsedMs: Int) {
-        for slot in skipSlots where !slot.dismissed {
+        for slot in [recapSlot!, introSlot!, fixedSlot!] where slot.hasData && !slot.dismissed {
             let inWindow = elapsedMs >= slot.startMs && elapsedMs < slot.endMs - 1_500
             if inWindow {
                 if !slot.visible {
@@ -430,7 +612,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
     }
 
     @objc private func skipTapped(_ sender: UIButton) {
-        guard let slot = skipSlots.first(where: { $0.button === sender }) else { return }
+        let slots = [recapSlot!, introSlot!, fixedSlot!]
+        guard let slot = slots.first(where: { $0.button === sender }) else { return }
         let now = Int(player.time.intValue)
         let seconds: Int
         if let fixed = slot.fixedJumpSec {
@@ -463,6 +646,16 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: work)
+    }
+
+    @objc private func doubleTapped(_ gesture: UITapGestureRecognizer) {
+        if gesture.location(in: view).x < view.bounds.midX {
+            player.jumpBackward(10)
+            toast("−10 s", seconds: 0.8)
+        } else {
+            player.jumpForward(10)
+            toast("+10 s", seconds: 0.8)
+        }
     }
 
     @objc private func closePlayer() {
@@ -543,33 +736,104 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
 
     private func refresh() {
         let icon = player.isPlaying ? "pause.fill" : "play.fill"
-        playButton.setImage(symbol(icon, size: 66), for: .normal)
+        playButton.setImage(symbol(icon, size: 62), for: .normal)
 
         // La rueda de carga: gira hasta que el vídeo avanza, y vuelve a girar solo si se queda parado.
         let now = player.time.intValue
         if player.isPlaying && now != lastTime && now > 0 {
             started = true
             stalledTicks = 0
-            spinner.stopAnimating()
+            if spinner.isAnimating { setLoading(false) }
         } else if started && player.isPlaying {
             stalledTicks += 1
-            if stalledTicks >= 3 { spinner.startAnimating() }
-        } else if started && !player.isPlaying {
-            spinner.stopAnimating()
+            if stalledTicks >= 3 && !spinner.isAnimating { setLoading(true) }
+        } else if started && !player.isPlaying && spinner.isAnimating {
+            setLoading(false)
         }
         lastTime = now
 
         applyResumeIfNeeded(now: Int(now))
         if started && resumeApplied { updateSkipButtons(elapsedMs: Int(now)) }
+        if started { chooseTracksIfNeeded() }
+
+        let total = Int(media.length.intValue)
+        if total > 0 && !durationReported {
+            durationReported = true
+            onDuration?(total)
+        }
 
         tick += 1
         if tick % 10 == 0, player.isPlaying { reportProgress() }
 
-        let total = Int(media.length.intValue)
         guard !scrubbing, total > 0 else { return }
         slider.value = player.position
         elapsedLabel.text = format(Int(now))
         remainingLabel.text = "-" + format(total - Int(now))
+    }
+
+    // MARK: - Audio, subtítulos y velocidad
+
+    private func matches(_ text: String, _ pattern: String) -> Bool {
+        text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// 3 = castellano claro, 2 = español, 1 = español latino, 0 = otro idioma.
+    private func spanishScore(_ name: String) -> Int {
+        if matches(name, "castellano|castilian|spain|españa|es-es|iberi|europe") { return 3 }
+        if matches(name, "latino|latin|es-419|es-mx|mexic|latam") { return 1 }
+        if matches(name, "spanish|español|espanol|\\bspa\\b|\\bes\\b|\\besp\\b") { return 2 }
+        return 0
+    }
+
+    /// Nada más empezar: pone el audio en castellano si el vídeo lo trae; si no, avisa y (si se pidió) activa los subtítulos.
+    private func chooseTracksIfNeeded() {
+        guard !tracksChosen, plan.audioLang == "es" else { return }
+        tracksTries += 1
+        let names = (player.audioTrackNames as? [String]) ?? []
+        let indexes = (player.audioTrackIndexes as? [NSNumber]) ?? []
+        // Las pistas tardan un poco en aparecer; se espera hasta unos 10 segundos.
+        guard names.count > 1 || tracksTries > 20 else { return }
+        tracksChosen = true
+
+        var best: (score: Int, name: String, index: Int32)?
+        for (name, index) in zip(names, indexes) where index.int32Value >= 0 {
+            let score = spanishScore(name)
+            if score > 0, score > (best?.score ?? 0) { best = (score, name, index.int32Value) }
+        }
+        if let best = best {
+            if player.currentAudioTrackIndex != best.index { player.currentAudioTrackIndex = best.index }
+            toast(best.score == 1 ? "Audio en español latino" : "Audio en castellano")
+            return
+        }
+        // No hay audio en español: se avisa y, si se pidió, se ponen subtítulos en español.
+        if plan.subsFallback, enableSpanishSubtitles() {
+            toast("Esta fuente no trae audio en castellano · subtítulos en español activados", seconds: 5)
+        } else {
+            toast("Esta fuente no trae audio en castellano · prueba otra de la lista", seconds: 5)
+        }
+    }
+
+    private func enableSpanishSubtitles() -> Bool {
+        let names = (player.videoSubTitlesNames as? [String]) ?? []
+        let indexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
+        var best: (score: Int, index: Int32)?
+        for (name, index) in zip(names, indexes) where index.int32Value >= 0 {
+            // Entre los de español, los "forzados" y los de personas sordas se dejan para el final.
+            var score = spanishScore(name) * 10
+            if score == 0 { continue }
+            if matches(name, "forced|forzad|sdh|hearing") { score -= 5 }
+            if score > (best?.score ?? 0) { best = (score, index.int32Value) }
+        }
+        guard let best = best else { return false }
+        player.currentVideoSubTitleIndex = best.index
+        return true
+    }
+
+    private func trackMenus() -> [UIMenuElement] {
+        [
+            UIMenu(title: "Audio", options: .displayInline, children: audioActions()),
+            UIMenu(title: "Subtítulos", options: .displayInline, children: subtitleActions()),
+        ]
     }
 
     private func audioActions() -> [UIAction] {
@@ -594,6 +858,17 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
         }
     }
 
+    private func speedActions() -> [UIAction] {
+        let speeds: [(String, Float)] = [("0,5×", 0.5), ("0,75×", 0.75), ("1× (normal)", 1.0), ("1,25×", 1.25), ("1,5×", 1.5), ("2×", 2.0)]
+        return speeds.map { label, value in
+            UIAction(title: label, state: abs(player.rate - value) < 0.01 ? .on : .off) { [weak self] _ in
+                guard let self = self else { return }
+                self.player.rate = value
+                self.speedButton.configuration?.title = "Velocidad (" + (label.components(separatedBy: " ").first ?? label) + ")"
+            }
+        }
+    }
+
     // MARK: - VLCMediaPlayerDelegate
 
     func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -601,17 +876,17 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate {
             guard let self = self else { return }
             switch self.player.state {
             case .opening:
-                self.spinner.startAnimating()
+                self.setLoading(true)
             case .buffering:
                 // VLC avisa de "buffering" también mientras se reproduce: solo cuenta antes de empezar.
-                if !self.started { self.spinner.startAnimating() }
+                if !self.started { self.setLoading(true) }
             case .playing:
-                if !self.started { self.spinner.startAnimating() }
+                if !self.started { self.setLoading(true) }
             case .error:
-                self.spinner.stopAnimating()
+                self.setLoading(false)
                 self.showError()
             case .ended:
-                self.spinner.stopAnimating()
+                self.setLoading(false)
                 self.reportProgress(finished: true)
                 self.setControls(visible: true)
             default:

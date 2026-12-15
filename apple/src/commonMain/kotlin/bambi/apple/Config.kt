@@ -32,6 +32,12 @@ data class AppConfig(
     val skipIntroSeconds: Int = 85,
     /** Si no hay datos de la serie, ofrecer un salto fijo de [skipIntroSeconds] (por defecto no, para no saltar de más). */
     val skipFallback: Boolean = false,
+    /** "es" = elegir sola la pista de audio en castellano al empezar; "orig" = no tocar el audio. */
+    val audioLang: String = "es",
+    /** Si el vídeo no trae audio en castellano, poner los subtítulos en español. */
+    val subsFallback: Boolean = true,
+    /** Iconos del reproductor en rojo (true) o blancos (false). */
+    val redButtons: Boolean = true,
 
     // Fuentes
     /** Pone antes las fuentes en castellano. */

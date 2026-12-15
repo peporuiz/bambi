@@ -78,13 +78,37 @@ data class PlayOptions(
     val introEndMs: Int = -1,
     /** Salto fijo en segundos cuando no hay datos de la serie (0 = no ofrecerlo). */
     val fallbackSkipSec: Int = 0,
+    /** Segunda línea bajo el título: "T2 · E5 · Nombre del episodio". */
+    val subtitle: String = "",
+    /** "es" = elegir sola la pista de audio en castellano; "orig" = dejar la que traiga el vídeo. */
+    val audioLang: String = "es",
+    /** Si no hay audio en castellano, activar los subtítulos en español. */
+    val subsFallback: Boolean = true,
+    /** Botones del reproductor en rojo (true) o en blanco (false). */
+    val redButtons: Boolean = true,
 )
+
+private val optionsJson = Json { encodeDefaults = true }
+
+/** Las opciones de reproducción como texto JSON, tal como las lee el reproductor. */
+fun optionsToJson(options: PlayOptions): String = optionsJson.encodeToString(PlayOptions.serializer(), options)
 
 /** Aviso de progreso de lo que se está reproduciendo (lo llama el reproductor cada pocos segundos y al cerrar). */
 object PlaybackHub {
     var listener: ((Long, Long) -> Unit)? = null
+
+    /** Lo llama el reproductor cuando ya sabe cuánto dura el vídeo (sirve para afinar los tiempos de saltar). */
+    var onDuration: ((Long) -> Unit)? = null
+
+    /** Lo pone la parte Swift: recibe opciones nuevas (JSON de [PlayOptions]) para el vídeo que se está viendo. */
+    var sendPlan: ((String) -> Unit)? = null
+
     fun report(positionMs: Long, durationMs: Long) {
         listener?.invoke(positionMs, durationMs)
+    }
+
+    fun duration(durationMs: Long) {
+        onDuration?.invoke(durationMs)
     }
 }
 
@@ -106,7 +130,7 @@ object ExternalPlayer {
     fun open(url: String, preference: String, title: String = "", options: PlayOptions = PlayOptions()): String {
         val embedded = canPlayEmbedded(url)
         if (preference == "embedded" || (preference == "auto" && embedded)) {
-            if (embedded && playEmbedded(url, title, Json.encodeToString(PlayOptions.serializer(), options))) return "Reproduciendo…"
+            if (embedded && playEmbedded(url, title, optionsToJson(options))) return "Reproduciendo…"
             return "El reproductor integrado no puede abrir este vídeo. " + openExternalPlayer(url, "auto")
         }
         return openExternalPlayer(url, preference)

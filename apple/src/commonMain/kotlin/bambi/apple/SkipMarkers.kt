@@ -26,18 +26,26 @@ object SkipMarkers {
     private val cache = mutableMapOf<String, PlayOptions>()
 
     /** Devuelve los tiempos del episodio (o [PlayOptions] vacío si no se encuentran o la web no responde a tiempo). */
-    suspend fun fetch(tmdbId: Int, season: Int, episode: Int, timeoutMs: Long = 3_500): PlayOptions {
-        val key = "$tmdbId/$season/$episode"
+    suspend fun fetch(
+        tmdbId: Int,
+        season: Int,
+        episode: Int,
+        durationMs: Long? = null,
+        timeoutMs: Long = 5_000,
+    ): PlayOptions {
+        // Con la duración del vídeo la base de datos elige la versión que mejor encaja; se guarda por tramos de 20 s.
+        val key = "$tmdbId/$season/$episode/${durationMs?.let { it / 20_000 } ?: 0}"
         cache[key]?.let { return it }
         return try {
             val response = withTimeoutOrNull(timeoutMs) {
                 Net.getJson<Response>(
                     "https://api.theintrodb.org/v4/media",
-                    params = mapOf(
-                        "tmdb_id" to tmdbId.toString(),
-                        "season" to season.toString(),
-                        "episode" to episode.toString(),
-                    ),
+                    params = buildMap {
+                        put("tmdb_id", tmdbId.toString())
+                        put("season", season.toString())
+                        put("episode", episode.toString())
+                        if (durationMs != null && durationMs > 0) put("duration_ms", durationMs.toString())
+                    },
                 )
             } ?: return PlayOptions()
             val recap = pick(response.recap)
@@ -52,6 +60,11 @@ object SkipMarkers {
             found
         } catch (e: CancellationException) {
             throw e
+        } catch (e: HttpStatusException) {
+            // 404: la base de datos no conoce este episodio. Se recuerda para no volver a preguntar.
+            val none = PlayOptions()
+            if (e.code == 404) cache[key] = none
+            none
         } catch (e: Exception) {
             PlayOptions()
         }
