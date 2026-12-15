@@ -1,5 +1,8 @@
 package bambi.apple
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -13,6 +16,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import io.ktor.client.request.get
 import io.ktor.client.statement.readRawBytes
@@ -27,14 +31,25 @@ object TmdbImages {
 }
 
 private object ImageCache {
-    private val cache = HashMap<String, ImageBitmap>()
+    // El orden de inserción sirve de "último uso": al gastar memoria se tiran primero las más antiguas,
+    // una a una (antes se vaciaba todo de golpe y las pantallas se entrecortaban al recargar).
+    private val cache = LinkedHashMap<String, ImageBitmap>()
     private var bytes = 0L
 
     /** Tope de memoria para las imágenes guardadas (en iPhone y iPad no conviene pasarse). */
     private const val MAX_BYTES = 150L * 1024 * 1024
 
+    private fun sizeOf(bitmap: ImageBitmap): Long = bitmap.width.toLong() * bitmap.height * 4
+
+    /** La imagen si ya está en memoria (y pasa a ser la más reciente). */
+    fun peek(url: String): ImageBitmap? {
+        val hit = cache.remove(url) ?: return null
+        cache[url] = hit
+        return hit
+    }
+
     suspend fun load(url: String): ImageBitmap? {
-        cache[url]?.let { return it }
+        peek(url)?.let { return it }
         val bitmap = try {
             val response = Net.http.get(url)
             if (response.status.value in 200..299) {
@@ -50,10 +65,10 @@ private object ImageCache {
             null
         }
         if (bitmap != null) {
-            val size = bitmap.width.toLong() * bitmap.height * 4
-            if (bytes + size > MAX_BYTES) {
-                cache.clear()
-                bytes = 0
+            val size = sizeOf(bitmap)
+            while (bytes + size > MAX_BYTES && cache.isNotEmpty()) {
+                val oldest = cache.keys.first()
+                cache.remove(oldest)?.let { bytes -= sizeOf(it) }
             }
             cache[url] = bitmap
             bytes += size
@@ -69,10 +84,17 @@ fun RemoteImage(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
 ) {
-    var bitmap by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    val cached = remember(url) { url?.let { ImageCache.peek(it) } }
+    var bitmap by remember(url) { mutableStateOf(cached) }
     LaunchedEffect(url) {
-        bitmap = if (url == null) null else ImageCache.load(url)
+        if (bitmap == null) bitmap = if (url == null) null else ImageCache.load(url)
     }
+    // Si la imagen ya estaba en memoria sale al instante; si llega de internet, aparece con un fundido suave.
+    val fade by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = if (cached != null) snap() else tween(260),
+        label = "imageFade",
+    )
     Box(modifier.background(Color(0xFF1E1E26))) {
         val loaded = bitmap
         if (loaded != null) {
@@ -80,7 +102,7 @@ fun RemoteImage(
                 bitmap = loaded,
                 contentDescription = null,
                 contentScale = contentScale,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade },
             )
         }
     }

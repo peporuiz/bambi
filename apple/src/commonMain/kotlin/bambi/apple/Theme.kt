@@ -1,7 +1,9 @@
 package bambi.apple
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -110,7 +112,12 @@ fun rememberHover(enabled: Boolean = true, onClick: (() -> Unit)? = null): Hover
 
 @Composable
 fun hoverScale(hovered: Boolean, target: Float): Float =
-    animateFloatAsState(if (hovered) target else 1f, label = "hoverScale").value
+    animateFloatAsState(
+        targetValue = if (hovered) target else 1f,
+        // Un muelle suave: se agranda al pulsar y vuelve con un pequeño rebote, sin saltos secos.
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow),
+        label = "hoverScale",
+    ).value
 
 enum class Glyph { Play, List, Search, Bolt, Settings, Trending, Star, Close, Plus, Check, Home, Tv, Film }
 

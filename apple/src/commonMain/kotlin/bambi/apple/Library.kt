@@ -35,13 +35,12 @@ data class ResumeEntry(
         get() = if (season != null && episode != null) "T$season · E$episode" else ""
 }
 
-/** "Mi lista" y "Seguir viendo": se guardan en un archivo junto a los ajustes. */
-class Library {
+/** "Mi lista" y "Seguir viendo" de un perfil: se guardan en un archivo propio junto a los ajustes. */
+class Library(private val fileName: String = "library.json") {
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
-    private val fileName = "library.json"
 
     var data by mutableStateOf(load())
         private set

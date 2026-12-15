@@ -185,6 +185,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     private var timer: Timer?
     private var hideWork: DispatchWorkItem?
+    private var pendingToggle: DispatchWorkItem?
+    private var shownIcon = "pause.fill"
+    private var lastDoubleTap = Date.distantPast
     private var scrubbing = false
     private var controlsVisible = true
     private var started = false
@@ -232,6 +235,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
         videoView.translatesAutoresizingMaskIntoConstraints = false
         videoView.backgroundColor = .black
+        // VLC mete dentro su propia vista con sus propios gestos y se quedaba con los toques:
+        // por eso a veces un toque no mostraba los botones. Así el vídeo no recibe ninguno.
+        videoView.isUserInteractionEnabled = false
         view.addSubview(videoView)
         NSLayoutConstraint.activate([
             videoView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -245,11 +251,11 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         buildToast()
         applyPlan(plan)
 
-        // Un toque muestra u oculta los controles; doble toque a un lado salta 10 s hacia ese lado.
-        let single = UITapGestureRecognizer(target: self, action: #selector(toggleControls))
+        // Un toque muestra los controles al instante (u los oculta, esperando un momento por si es doble toque);
+        // doble toque a un lado salta 10 s hacia ese lado.
+        let single = UITapGestureRecognizer(target: self, action: #selector(singleTapped))
         let double = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
         double.numberOfTapsRequired = 2
-        single.require(toFail: double)
         single.delegate = self
         double.delegate = self
         view.addGestureRecognizer(single)
@@ -265,7 +271,17 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     /// Los toques sobre botones y la barra son de ellos, no de los gestos de la pantalla.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        !(touch.view is UIControl)
+        var current: UIView? = touch.view
+        while let item = current {
+            if item is UIControl { return false }
+            current = item.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -294,7 +310,33 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: weight))
     }
 
-    private func styleBig(_ button: UIButton) {
+    /// Al pulsar, el botón se encoge un poco y vuelve con un rebote suave: se nota que "ha entrado" el toque.
+    private func addPressFeedback(_ button: UIButton) {
+        button.addTarget(self, action: #selector(pressDown(_:)), for: [.touchDown, .touchDragEnter])
+        button.addTarget(self, action: #selector(pressUp(_:)),
+                         for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+    }
+
+    @objc private func pressDown(_ sender: UIButton) {
+        UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            sender.transform = CGAffineTransform(scaleX: 0.86, y: 0.86)
+            sender.alpha = 0.8
+        }
+    }
+
+    @objc private func pressUp(_ sender: UIButton) {
+        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.55, initialSpringVelocity: 6,
+                       options: [.beginFromCurrentState, .allowUserInteraction]) {
+            sender.transform = .identity
+            sender.alpha = 1
+        }
+    }
+
+    private func styleBig(_ button: UIButton, side: CGFloat) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: side).isActive = true
+        button.heightAnchor.constraint(equalToConstant: side).isActive = true
+        addPressFeedback(button)
         button.tintColor = accent
         button.layer.shadowColor = UIColor.black.cgColor
         button.layer.shadowOpacity = 0.55
@@ -350,6 +392,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         // Arriba: flecha para volver, título en negrita y, debajo, temporada y episodio.
         closeButton.setImage(symbol("arrow.left", size: 24), for: .normal)
         closeButton.tintColor = .white
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        closeButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
+        addPressFeedback(closeButton)
         closeButton.addTarget(self, action: #selector(closePlayer), for: .touchUpInside)
 
         titleLabel.text = titleText
@@ -380,14 +426,16 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         playButton.addTarget(self, action: #selector(togglePlay), for: .touchUpInside)
         forwardButton.setImage(symbol("goforward.10", size: 42), for: .normal)
         forwardButton.addTarget(self, action: #selector(forward10), for: .touchUpInside)
-        for button in [backButton, playButton, forwardButton] { styleBig(button) }
+        styleBig(backButton, side: 84)
+        styleBig(playButton, side: 104)
+        styleBig(forwardButton, side: 84)
 
         centerStack.addArrangedSubview(backButton)
         centerStack.addArrangedSubview(playButton)
         centerStack.addArrangedSubview(forwardButton)
         centerStack.axis = .horizontal
         centerStack.alignment = .center
-        centerStack.spacing = 60
+        centerStack.spacing = 36
         centerStack.translatesAutoresizingMaskIntoConstraints = false
         controls.addSubview(centerStack)
 
@@ -627,14 +675,30 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     // MARK: - Manejo de los controles
 
-    @objc private func toggleControls() {
-        setControls(visible: !controlsVisible)
+    @objc private func singleTapped() {
+        pendingToggle?.cancel()
+        if !controlsVisible {
+            // Respuesta inmediata: nada de esperar a ver si es un doble toque.
+            setControls(visible: true)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            // Si justo fue un doble toque (salto de 10 s), los controles se quedan como están.
+            if Date().timeIntervalSince(self.lastDoubleTap) < 0.6 { return }
+            self.setControls(visible: false)
+        }
+        pendingToggle = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
     }
 
     private func setControls(visible: Bool) {
         controlsVisible = visible
-        UIView.animate(withDuration: 0.2) { self.controls.alpha = visible ? 1 : 0 }
         controls.isUserInteractionEnabled = visible
+        UIView.animate(withDuration: 0.25, delay: 0,
+                       options: [.beginFromCurrentState, .curveEaseInOut, .allowUserInteraction]) {
+            self.controls.alpha = visible ? 1 : 0
+        }
         if visible { scheduleHide() }
     }
 
@@ -649,6 +713,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
 
     @objc private func doubleTapped(_ gesture: UITapGestureRecognizer) {
+        lastDoubleTap = Date()
+        pendingToggle?.cancel()
         if gesture.location(in: view).x < view.bounds.midX {
             player.jumpBackward(10)
             toast("−10 s", seconds: 0.8)
@@ -735,8 +801,14 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     }
 
     private func refresh() {
+        // Solo se cambia el icono cuando de verdad cambia (antes se reponía cada 0,5 s y podía pisar un toque).
         let icon = player.isPlaying ? "pause.fill" : "play.fill"
-        playButton.setImage(symbol(icon, size: 62), for: .normal)
+        if icon != shownIcon {
+            shownIcon = icon
+            UIView.transition(with: playButton, duration: 0.18, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                self.playButton.setImage(self.symbol(icon, size: 62), for: .normal)
+            }
+        }
 
         // La rueda de carga: gira hasta que el vídeo avanza, y vuelve a girar solo si se queda parado.
         let now = player.time.intValue

@@ -64,6 +64,8 @@ data class AppConfig(
     val featuredRotation: Boolean = true,
     /** Enseña la animación de entrada al abrir la app. */
     val intro: Boolean = true,
+    /** Pregunta "¿Quién está viendo ahora?" al abrir la app (si no, entra directo con el último perfil). */
+    val askProfile: Boolean = true,
     /** Identificadores de las categorías visibles bajo la portada del Inicio. */
     val homeCategories: List<String> = listOf(
         "acclaimed", "classics", "drama", "spanish", "action", "comedy", "scifi", "kids", "family", "docs",

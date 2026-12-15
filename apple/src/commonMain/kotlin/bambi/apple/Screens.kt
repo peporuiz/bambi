@@ -2,12 +2,20 @@
 
 package bambi.apple
 
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -33,6 +41,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -48,20 +58,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,7 +82,9 @@ import com.shieldstream.tv.model.HdrType
 import com.shieldstream.tv.network.dto.TmdbEpisodeDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlin.math.absoluteValue
 import kotlin.math.roundToInt
 
 /** Un decimal con coma, como en español: 7,8. */
@@ -182,72 +193,81 @@ private fun PosterRowView(row: PosterRow, onOpen: (Poster) -> Unit) {
 
 @Composable
 private fun FeaturedCarousel(items: List<Poster>, auto: Boolean, onOpen: (Poster) -> Unit) {
-    var index by remember(items) { mutableIntStateOf(0) }
-    LaunchedEffect(index, items, auto) {
-        if (auto && items.size > 1) {
-            delay(10_000)
-            index = (index + 1) % items.size
-        }
-    }
+    if (items.isEmpty()) return
     val layout = appLayout()
-    val current = items[index.coerceIn(items.indices)]
-    val hover = rememberHover(true) { onOpen(current) }
     val shape = RoundedCornerShape(if (layout.compact) 12.dp else 18.dp)
-    // Deslizar con el dedo: a la izquierda pasa a la siguiente, a la derecha vuelve a la anterior.
-    var drag by remember { mutableFloatStateOf(0f) }
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = layout.pad)
-            .height(layout.heroHeight)
-            .clip(shape)
-            .then(if (hover.hovered) Modifier.border(3.dp, Color.White, shape) else Modifier)
-            .then(hover.modifier)
-            .pointerInput(items) {
-                detectHorizontalDragGestures(
-                    onDragStart = { drag = 0f },
-                    onDragEnd = {
-                        if (items.size > 1) {
-                            if (drag < -70f) index = (index + 1) % items.size
-                            if (drag > 70f) index = (index - 1 + items.size) % items.size
-                        }
-                        drag = 0f
-                    },
-                    onDragCancel = { drag = 0f },
-                    onHorizontalDrag = { change, amount ->
-                        change.consume()
-                        drag += amount
-                    },
-                )
-            },
-    ) {
-        Box(
-            Modifier.fillMaxSize().graphicsLayer {
-                translationX = drag * 0.4f
-                alpha = 1f - (kotlin.math.abs(drag) / 900f).coerceIn(0f, 0.35f)
-            },
-        ) {
-            Crossfade(targetState = current, animationSpec = tween(500), label = "featured") { featured ->
-                FeaturedSlide(featured, layout.compact)
+    val n = items.size
+    val loop = n > 1
+    // Carrusel de verdad: el dedo arrastra la imagen, se ve un trozo de la siguiente y al soltar encaja con un muelle.
+    // Para que dé la vuelta sin fin hay muchas páginas virtuales y se empieza por la del medio.
+    val total = if (loop) n * 1000 else 1
+    val pagerState = rememberPagerState(initialPage = if (loop) n * 500 else 0) { total }
+    val scope = rememberCoroutineScope()
+
+    // Pasa sola cada 10 s desde que el carrusel se queda quieto; si lo tocas, la cuenta vuelve a empezar.
+    LaunchedEffect(auto, loop, pagerState) {
+        if (!auto || !loop) return@LaunchedEffect
+        snapshotFlow { pagerState.settledPage to pagerState.isScrollInProgress }.collectLatest { (page, moving) ->
+            if (!moving) {
+                delay(10_000)
+                pagerState.animateScrollToPage(page + 1, animationSpec = tween(750, easing = FastOutSlowInEasing))
             }
         }
-        if (items.size > 1) {
+    }
+
+    Box(Modifier.fillMaxWidth()) {
+        HorizontalPager(
+            state = pagerState,
+            contentPadding = PaddingValues(horizontal = layout.pad),
+            pageSpacing = 10.dp,
+            beyondViewportPageCount = 1,
+            modifier = Modifier.fillMaxWidth().height(layout.heroHeight),
+        ) { page ->
+            val item = items[page % n]
+            val hover = rememberHover(true) { onOpen(item) }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        // Las páginas de al lado se ven un poco más pequeñas y apagadas, y se acercan al deslizar.
+                        val away = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                            .absoluteValue.coerceIn(0f, 1f)
+                        alpha = 1f - 0.4f * away
+                        val s = 1f - 0.05f * away
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .clip(shape)
+                    .then(if (hover.hovered) Modifier.border(3.dp, Color.White, shape) else Modifier)
+                    .then(hover.modifier),
+            ) {
+                FeaturedSlide(item, layout.compact)
+            }
+        }
+        if (loop) {
+            val current = pagerState.currentPage % n
             Row(
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
             ) {
                 items.indices.forEach { i ->
-                    val dot = rememberHover(true) { index = i }
+                    val dot = rememberHover(true) {
+                        scope.launch {
+                            pagerState.animateScrollToPage(
+                                pagerState.currentPage + (i - current),
+                                animationSpec = tween(600, easing = FastOutSlowInEasing),
+                            )
+                        }
+                    }
+                    val dotWidth by animateDpAsState(if (i == current) 18.dp else 6.dp, tween(250), label = "dotWidth")
+                    val dotColor by animateColorAsState(
+                        if (i == current) Color.White else Color.White.copy(alpha = 0.4f),
+                        tween(250),
+                        label = "dotColor",
+                    )
                     Box(dot.modifier.padding(horizontal = 2.dp, vertical = 6.dp)) {
-                        Box(
-                            Modifier
-                                .size(width = if (i == index) 18.dp else 6.dp, height = 6.dp)
-                                .background(
-                                    if (i == index) Color.White else Color.White.copy(alpha = 0.4f),
-                                    CircleShape,
-                                ),
-                        )
+                        Box(Modifier.size(width = dotWidth, height = 6.dp).background(dotColor, CircleShape))
                     }
                 }
             }
@@ -734,8 +754,10 @@ fun DetailScreen(
         }
     }
     DisposableEffect(panelOpen) {
-        hub.handler = if (panelOpen) ({ panelOpen = false; true }) else null
-        onDispose { hub.handler = null }
+        val mine: (() -> Boolean)? = if (panelOpen) ({ panelOpen = false; true }) else null
+        hub.handler = mine
+        // Con las transiciones, la ficha que se va puede cerrarse después de que llegue la nueva: solo se quita lo propio.
+        onDispose { if (hub.handler === mine) hub.handler = null }
     }
 
     fun reqFor(episode: TmdbEpisodeDto?): Req? =
@@ -1067,7 +1089,21 @@ fun DetailScreen(
             modifier = Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = 8.dp + topInset()),
         )
 
-        if (panelOpen) {
+        // El panel sube desde abajo en el móvil (entra desde la derecha en la tableta) con un fundido, en vez de aparecer de golpe.
+        val sheet = appLayout().compact
+        AnimatedVisibility(
+            visible = panelOpen,
+            enter = fadeIn(tween(240)) + if (sheet) {
+                slideInVertically(tween(340, easing = FastOutSlowInEasing)) { it / 4 }
+            } else {
+                slideInHorizontally(tween(340, easing = FastOutSlowInEasing)) { it / 5 }
+            },
+            exit = fadeOut(tween(200)) + if (sheet) {
+                slideOutVertically(tween(280, easing = FastOutSlowInEasing)) { it / 4 }
+            } else {
+                slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { it / 5 }
+            },
+        ) {
             val req = panelReq
             SourcesPanel(
                 config = config,

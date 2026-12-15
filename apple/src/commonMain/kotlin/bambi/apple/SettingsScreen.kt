@@ -373,6 +373,9 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                 ToggleRow("Animación de entrada", "El gatito de Bambi al abrir la aplicación (un toque la salta).", config.intro) {
                     onChange(config.copy(intro = it))
                 }
+                ToggleRow("Preguntar quién ve al abrir", "Enseña los perfiles al abrir la app. Si lo apagas, entra directo con el último perfil (siempre puedes cambiar con el icono de arriba a la derecha).", config.askProfile) {
+                    onChange(config.copy(askProfile = it))
+                }
             }
 
             // ── Acerca de ──
