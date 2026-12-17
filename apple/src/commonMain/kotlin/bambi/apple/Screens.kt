@@ -81,6 +81,7 @@ import androidx.compose.ui.zIndex
 import com.shieldstream.tv.model.HdrType
 import com.shieldstream.tv.network.dto.TmdbEpisodeDto
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -698,6 +699,8 @@ fun DetailScreen(
     var panelOpen by remember(base) { mutableStateOf(false) }
     var message by remember(base) { mutableStateOf<String?>(null) }
     var playing by remember(base) { mutableStateOf(false) }
+    // La comprobación o descarga en marcha (para poder cancelarla con el botón «Cancelar»).
+    var playJob by remember(base) { mutableStateOf<Job?>(null) }
     // Mientras se abre el reproductor (tiempos de saltar, etc.) los botones de reproducir quedan bloqueados.
     var launching by remember(base) { mutableStateOf(false) }
     var sourcesError by remember(base) { mutableStateOf<String?>(null) }
@@ -751,10 +754,10 @@ fun DetailScreen(
     // Descarga por adelantado los tiempos de resumen e introducción del episodio elegido y del siguiente,
     // para que al pulsar Reproducir ya estén (la primera conexión a veces tarda).
     val selectedEpisode = selected?.episode_number
-    LaunchedEffect(base, season, selectedEpisode) {
+    LaunchedEffect(base, season, selectedEpisode, detail?.imdbId) {
         if (base.isTv && selectedEpisode != null) {
-            SkipMarkers.fetch(base.id, season, selectedEpisode, timeoutMs = 8_000)
-            SkipMarkers.fetch(base.id, season, selectedEpisode + 1, timeoutMs = 8_000)
+            SkipMarkers.fetch(base.id, season, selectedEpisode, timeoutMs = 8_000, imdbId = detail?.imdbId)
+            SkipMarkers.fetch(base.id, season, selectedEpisode + 1, timeoutMs = 8_000, imdbId = detail?.imdbId)
         }
     }
     DisposableEffect(panelOpen) {
@@ -868,7 +871,14 @@ fun DetailScreen(
                 PlaybackHub.notice("No encuentro fuentes para T$nextSeason · E${nextEpisode.episode_number}.")
                 return@launch
             }
-            val working = Resolver.firstWorking(candidates, config)
+            var lastNotice = ""
+            val working = Resolver.playable(candidates, config, onStatus = { text ->
+                // Los avisos del reproductor solo se repiten cuando cambia el texto (no cada 3 segundos).
+                if (text.substringBefore(':') != lastNotice) {
+                    lastNotice = text.substringBefore(':')
+                    PlaybackHub.notice(text)
+                }
+            })
             val best = working.option
             val bestUrl = working.url
             if (best == null || bestUrl == null) {
@@ -908,7 +918,7 @@ fun DetailScreen(
             )
             // Los tiempos de resumen e introducción de este episodio (si no responden pronto, se sigue sin ellos).
             if (base.isTv && req.season != null && req.episode != null) {
-                val markers = SkipMarkers.fetch(base.id, req.season, req.episode)
+                val markers = SkipMarkers.fetch(base.id, req.season, req.episode, imdbId = detail?.imdbId)
                 options = options.copy(
                     recapStartMs = markers.recapStartMs,
                     recapEndMs = markers.recapEndMs,
@@ -929,15 +939,18 @@ fun DetailScreen(
             PlaybackHub.onDuration = { duration ->
                 if (base.isTv && req.season != null && req.episode != null) {
                     scope.launch {
-                        val refined = SkipMarkers.fetch(base.id, req.season, req.episode, durationMs = duration, timeoutMs = 6_000)
+                        val refined = SkipMarkers.fetch(
+                            base.id, req.season, req.episode, durationMs = duration, timeoutMs = 6_000, imdbId = detail?.imdbId,
+                        )
                         val hasData = refined.recapEndMs >= 0 || refined.introEndMs >= 0 || refined.creditsStartMs >= 0
                         if (hasData) {
+                            // Lo ajustado a esta versión manda; lo que no traiga se queda como estaba (no se pierde nada).
                             val updated = sent.copy(
-                                recapStartMs = refined.recapStartMs,
-                                recapEndMs = refined.recapEndMs,
-                                introStartMs = refined.introStartMs,
-                                introEndMs = refined.introEndMs,
-                                creditsStartMs = refined.creditsStartMs,
+                                recapStartMs = if (refined.recapEndMs >= 0) refined.recapStartMs else sent.recapStartMs,
+                                recapEndMs = if (refined.recapEndMs >= 0) refined.recapEndMs else sent.recapEndMs,
+                                introStartMs = if (refined.introEndMs >= 0) refined.introStartMs else sent.introStartMs,
+                                introEndMs = if (refined.introEndMs >= 0) refined.introEndMs else sent.introEndMs,
+                                creditsStartMs = if (refined.creditsStartMs >= 0) refined.creditsStartMs else sent.creditsStartMs,
                                 fallbackSkipSec = 0,
                             )
                             PlaybackHub.sendPlan?.invoke(optionsToJson(updated))
@@ -946,25 +959,64 @@ fun DetailScreen(
                 }
             }
             PlaybackHub.onNext = { playNext(req) }
+            // Sin audio ni subtítulos en español dentro del vídeo, el reproductor pide unos subtítulos de internet.
+            PlaybackHub.onSubtitles = {
+                val imdb = detail?.imdbId
+                if (imdb == null) {
+                    PlaybackHub.notice("No hay subtítulos disponibles para este título.")
+                } else {
+                    scope.launch {
+                        val path = ExternalSubtitles.spanish(imdb, req.season, req.episode, option.release.ifBlank { option.name })
+                        if (path != null) {
+                            PlaybackHub.sendSubtitle?.invoke(path)
+                        } else {
+                            PlaybackHub.notice("No he encontrado subtítulos en español para este vídeo.")
+                        }
+                    }
+                }
+            }
             message = ExternalPlayer.open(url, config.player, base.title, options)
             launching = false
         }
     }
     playOptionLater = ::playOption
 
-    /** «Reproducir»: busca, prueba las fuentes por orden hasta que una funciona y la abre. */
-    fun playBest(req: Req) {
+    /** Empieza a bajar al dispositivo el vídeo de una fuente que ya se ha comprobado (para verlo sin conexión). */
+    fun beginDownload(option: StreamOption, url: String, req: Req) {
+        val episodeInfo = episodes?.firstOrNull { it.episode_number == req.episode }?.takeIf { base.isTv }
+        val title = detail?.poster ?: base
+        val id = Downloads.begin(title, req.season, req.episode, episodeInfo?.name.orEmpty(), option, url)
+        message = "Descarga empezada: la verás en el icono ⤓ de arriba (Descargas)."
+        val imdb = detail?.imdbId
+        if (imdb != null) {
+            // Se guardan también unos subtítulos en español, para poder usarlos sin conexión.
+            scope.launch {
+                val file = "dl_$id.srt"
+                val path = ExternalSubtitles.spanish(imdb, req.season, req.episode, option.release.ifBlank { option.name }, saveAs = file)
+                if (path != null) Downloads.setSubtitle(id, file)
+            }
+        }
+    }
+
+    /** «Reproducir»: busca, prueba las fuentes por orden hasta que una funciona y la abre (o la descarga al dispositivo). */
+    fun playBest(req: Req, download: Boolean = false) {
         playing = true
         message = null
         panelReq = req
-        scope.launch {
+        playJob = scope.launch {
             if (!startSearch(req)) {
                 playing = false
                 return@launch
             }
             message = "Buscando fuentes…"
             val results = awaitSources(req)
-            val candidates = results?.let { Repo.sortSources(it.options, config) }.orEmpty()
+            val sorted = results?.let { Repo.sortSources(it.options, config) }.orEmpty()
+            // Para guardar en el dispositivo se prefieren las fuentes de un tamaño razonable (Ajustes).
+            val candidates = if (download && config.downloadMaxGb > 0) {
+                sorted.filter { (it.sizeGb ?: 0.0) <= config.downloadMaxGb }.ifEmpty { sorted }
+            } else {
+                sorted
+            }
             if (candidates.isEmpty()) {
                 message = when {
                     results == null -> null
@@ -975,14 +1027,18 @@ fun DetailScreen(
                 return@launch
             }
             message = "Comprobando fuentes…"
-            val working = Resolver.firstWorking(candidates, config) { n, total ->
-                message = "Comprobando fuente $n de $total…"
-            }
+            val working = Resolver.playable(
+                candidates, config,
+                onTry = { n, total -> message = "Comprobando fuente $n de $total…" },
+                onStatus = { message = it },
+            )
             val best = working.option
             val bestUrl = working.url
             playing = false
             if (best == null || bestUrl == null) {
                 message = working.message ?: "Ninguna fuente ha funcionado."
+            } else if (download) {
+                beginDownload(best, bestUrl, req)
             } else {
                 message = null
                 playOption(best, bestUrl)
@@ -994,9 +1050,14 @@ fun DetailScreen(
     fun pickSource(option: StreamOption) {
         playing = true
         message = "Comprobando la fuente…"
-        scope.launch {
+        playJob = scope.launch {
             val r = try {
-                Resolver.resolve(option, config)
+                if (!option.cached && config.downloadUncached) {
+                    message = "No está en caché: se descargará en ${config.debrid.title}…"
+                    Resolver.downloadAndWait(option, config) { message = it }
+                } else {
+                    Resolver.resolve(option, config)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1048,10 +1109,11 @@ fun DetailScreen(
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.40f to Color.Transparent, 1f to Color.Black)))
         }
 
+        val pageScroll = rememberScrollState()
         Column(
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(pageScroll)
                 .padding(top = (if (layout.compact) 120.dp else 84.dp) + topInset(), bottom = 72.dp + bottomInset()),
         ) {
             Column(Modifier.padding(horizontal = pad).widthIn(max = 640.dp)) {
@@ -1146,6 +1208,30 @@ fun DetailScreen(
                                 },
                             )
                         }
+                        if (playing) {
+                            BambiButton(
+                                text = "Cancelar",
+                                onClick = {
+                                    playJob?.cancel()
+                                    playJob = null
+                                    playing = false
+                                    message = "Cancelado."
+                                },
+                            )
+                        }
+                        // Descargar al dispositivo (para ver sin conexión): película, o el episodio elegido.
+                        val offline = activeReq?.let { r -> Downloads.find(d?.poster ?: base, r.season, r.episode) }
+                        BambiButton(
+                            text = when {
+                                offline == null -> "Descargar$episodeCode"
+                                offline.isDone -> "Descargado ✓"
+                                offline.isError -> "Reintentar descarga"
+                                else -> "Descargando ${(offline.fraction * 100).toInt()} %"
+                            },
+                            icon = Glyph.Download,
+                            enabled = ready && !playing && !launching && (offline == null || offline.isError),
+                            onClick = { activeReq?.let { playBest(it, download = true) } },
+                        )
                         BambiButton(
                             text = "Fuentes",
                             icon = Glyph.List,
@@ -1215,11 +1301,19 @@ fun DetailScreen(
             }
         }
 
-        BambiButton(
-            text = "‹  Atrás",
-            onClick = onBack,
-            modifier = Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = 8.dp + topInset()),
-        )
+        // El botón Atrás solo se ve arriba del todo: al bajar se desvanece (para volver, también se puede
+        // deslizar desde el borde izquierdo de la pantalla hacia la derecha).
+        val backAlpha = (1f - pageScroll.value / 140f).coerceIn(0f, 1f)
+        if (backAlpha > 0.03f) {
+            BambiButton(
+                text = "‹  Atrás",
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 12.dp, top = 8.dp + topInset())
+                    .graphicsLayer { alpha = backAlpha },
+            )
+        }
 
         // El panel sube desde abajo en el móvil (entra desde la derecha en la tableta) con un fundido, en vez de aparecer de golpe.
         val sheet = appLayout().compact

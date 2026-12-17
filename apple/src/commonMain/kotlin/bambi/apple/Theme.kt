@@ -119,7 +119,7 @@ fun hoverScale(hovered: Boolean, target: Float): Float =
         label = "hoverScale",
     ).value
 
-enum class Glyph { Play, List, Search, Bolt, Settings, Trending, Star, Close, Plus, Check, Home, Tv, Film }
+enum class Glyph { Play, List, Search, Bolt, Settings, Trending, Star, Close, Plus, Check, Home, Tv, Film, Download }
 
 /** Iconos dibujados a mano (así no hace falta ninguna librería de iconos). */
 @Composable
@@ -254,6 +254,13 @@ fun GlyphIcon(glyph: Glyph, tint: Color, modifier: Modifier = Modifier, size: Dp
                 )
                 drawLine(tint, Offset(w * 0.34f, h * 0.12f), Offset(w * 0.34f, h * 0.88f), strokeWidth = w * 0.08f)
                 drawLine(tint, Offset(w * 0.66f, h * 0.12f), Offset(w * 0.66f, h * 0.88f), strokeWidth = w * 0.08f)
+            }
+            Glyph.Download -> {
+                // Flecha hacia abajo sobre una bandeja.
+                drawLine(tint, Offset(w * 0.5f, h * 0.12f), Offset(w * 0.5f, h * 0.62f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.3f, h * 0.44f), Offset(w * 0.5f, h * 0.64f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.7f, h * 0.44f), Offset(w * 0.5f, h * 0.64f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.18f, h * 0.88f), Offset(w * 0.82f, h * 0.88f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)
             }
             Glyph.Close -> {
                 drawLine(tint, Offset(w * 0.2f, h * 0.2f), Offset(w * 0.8f, h * 0.8f), strokeWidth = w * 0.12f, cap = StrokeCap.Round)

@@ -68,10 +68,20 @@ class Resolution(
     val notCached: Boolean = false,
     /** Hay que dejar de probar más fuentes (el servicio pide calma o ha bloqueado el acceso). */
     val stop: Boolean = false,
+    /** El servicio ya la está descargando: esperando un poco, estará lista. */
+    val downloading: Boolean = false,
 )
 
 /** La primera fuente de la lista que funciona (o el motivo de que ninguna lo haga). */
-class WorkingSource(val option: StreamOption?, val url: String?, val message: String?)
+class WorkingSource(
+    val option: StreamOption?,
+    val url: String?,
+    val message: String?,
+    /** Había que dejar de probar (el servicio pide calma o ha bloqueado el acceso). */
+    val stopped: Boolean = false,
+    /** Ninguna fuente está en caché: lo que queda es descargar una en el servicio. */
+    val needsDownload: Boolean = false,
+)
 
 /**
  * Comprueba las fuentes antes de abrirlas: «Reproducir» prueba las fuentes en orden hasta que una funciona. Se salta
@@ -93,7 +103,8 @@ object Resolver {
     ): WorkingSource {
         // Con fuentes en caché solo se prueban esas (las demás obligarían al servicio a descargar primero).
         val cached = options.filter { it.cached }
-        val pool = (if (cached.isNotEmpty()) cached else options.take(2)).take(max)
+        if (cached.isEmpty()) return WorkingSource(null, null, null, needsDownload = true)
+        val pool = cached.take(max)
         var last: String? = null
         for ((i, option) in pool.withIndex()) {
             onTry(i + 1, pool.size)
@@ -106,15 +117,81 @@ object Resolver {
             }
             if (r.url != null) return WorkingSource(option, r.url, null)
             if (r.message != null) last = r.message
-            if (r.stop) return WorkingSource(null, null, r.message)
+            if (r.stop) return WorkingSource(null, null, r.message, stopped = true)
         }
         val detail = last?.let { " ($it)" }.orEmpty()
-        val why = if (cached.isEmpty()) {
-            "Ninguna fuente de la lista está en caché de ${cfg.debrid.title}$detail. Prueba una desde «Fuentes»."
-        } else {
-            "Ninguna de las ${pool.size} fuentes probadas funcionó$detail. Prueba otra desde «Fuentes»."
-        }
+        val why = "Ninguna de las ${pool.size} fuentes probadas funcionó$detail. Prueba otra desde «Fuentes»."
         return WorkingSource(null, null, why)
+    }
+
+    /**
+     * Lo que hace «Reproducir»: la primera fuente en caché que funciona y, si no hay ninguna en caché, descarga la mejor
+     * en el servicio y espera a que esté lista ([onStatus] va contando cómo va).
+     */
+    suspend fun playable(
+        options: List<StreamOption>,
+        cfg: AppConfig,
+        onTry: (Int, Int) -> Unit = { _, _ -> },
+        onStatus: (String) -> Unit = {},
+    ): WorkingSource {
+        val first = firstWorking(options, cfg, 8, onTry)
+        if (first.url != null || first.stopped || !first.needsDownload) return first
+        if (!cfg.downloadUncached) {
+            return WorkingSource(
+                null, null,
+                "Ninguna fuente de la lista está en caché de ${cfg.debrid.title}. Activa «Descargar las que no están en caché» en Ajustes o elige una desde «Fuentes».",
+            )
+        }
+        val target = downloadCandidate(options)
+            ?: return WorkingSource(null, null, "Ninguna fuente tiene semillas para descargarla ahora mismo.")
+        onStatus("Ninguna está en caché: descargando «${target.release.ifBlank { target.name }.take(60)}» en ${cfg.debrid.title}…")
+        val r = try {
+            downloadAndWait(target, cfg, onStatus)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Resolution(null, Repo.explain(e))
+        }
+        return if (r.url != null) {
+            WorkingSource(target, r.url, null)
+        } else {
+            WorkingSource(null, null, r.message ?: "No se ha podido descargar la fuente.", stopped = r.stop)
+        }
+    }
+
+    /** La mejor fuente para descargar: con semillas, a ser posible sana (5 o más) y de un tamaño razonable (hasta 15 GB). */
+    fun downloadCandidate(options: List<StreamOption>): StreamOption? {
+        val alive = options.filter { (it.seeds ?: 1) > 0 }
+        if (alive.isEmpty()) return null
+        val healthy = alive.filter { (it.seeds ?: 5) >= 5 }.ifEmpty { alive }
+        val reasonable = healthy.filter { (it.sizeGb ?: 0.0) <= 15.0 }.ifEmpty { healthy }
+        return reasonable.first()
+    }
+
+    /**
+     * Pide al servicio que descargue la fuente (no estaba en caché) y espera a que esté lista, hasta unos 4 minutos.
+     * Con Real-Debrid se hace directamente con su API; con los demás, pidiendo el enlace a través de Torrentio, que lo añade.
+     */
+    suspend fun downloadAndWait(option: StreamOption, cfg: AppConfig, onStatus: (String) -> Unit): Resolution {
+        val direct = cfg.debrid == Debrid.REAL_DEBRID && cfg.debridToken.isNotBlank() &&
+            (option.magnet != null || option.hash != null)
+        return if (direct) realDebridDownload(option, cfg, onStatus) else waitWithProbe(option, cfg, onStatus)
+    }
+
+    private suspend fun waitWithProbe(option: StreamOption, cfg: AppConfig, onStatus: (String) -> Unit): Resolution {
+        val service = cfg.debrid.title
+        if (option.packSeason != null) return Resolution(null, "Los packs de temporada solo se pueden abrir con Real-Debrid.")
+        repeat(24) { n ->
+            val r = probe(option.url, service)
+            if (r.url != null || r.stop || !r.downloading) return r
+            onStatus("$service está descargando la fuente… (${(n + 1) * 10} s)")
+            delay(10_000)
+        }
+        return Resolution(
+            null,
+            "$service sigue descargando esta fuente. Vuelve a pulsar Reproducir en unos minutos: estará lista.",
+            notCached = true,
+        )
     }
 
     // ───────────────────────── Comprobar un enlace ─────────────────────────
@@ -123,7 +200,7 @@ object Resolver {
         if (!finalUrl.contains("torrentio") || !finalUrl.contains("/videos/")) return null
         val file = finalUrl.substringBefore('?').substringAfterLast('/')
         return when {
-            file.startsWith("downloading") -> Resolution(null, "$service no la tiene en caché: empezaría a descargarla.", notCached = true)
+            file.startsWith("downloading") -> Resolution(null, "$service no la tiene en caché: empezaría a descargarla.", notCached = true, downloading = true)
             file.startsWith("download_failed") -> Resolution(null, "La descarga en $service ha fallado.", notCached = true)
             file.startsWith("failed_access") -> Resolution(null, "$service rechaza tu clave.", stop = true)
             file.startsWith("failed_rar") -> Resolution(null, "Viene empaquetada en RAR.", notCached = true)
@@ -227,6 +304,102 @@ object Resolver {
             if (best != null) return best["id"]?.jsonPrimitive?.intOrNull
         }
         return null
+    }
+
+    /** Texto con la velocidad de descarga, sin librerías de formato: «4,2 MB/s». */
+    private fun speedText(bytesPerSecond: Long): String {
+        val tenths = bytesPerSecond / 100_000
+        return "${tenths / 10},${tenths % 10} MB/s"
+    }
+
+    /** Archivo que hay que descargar dentro del torrent: el capítulo (pack), el que dice la fuente, o el vídeo más grande. */
+    private fun pickDownloadFile(files: List<JsonObject>, o: StreamOption): Int? {
+        val season = o.packSeason
+        val episode = o.packEpisode
+        if (season != null && episode != null) return pickEpisodeFile(files, season, episode)
+        val videos = files.filter { VIDEO.containsMatchIn(it["path"]?.jsonPrimitive?.contentOrNull.orEmpty()) }
+        if (videos.isEmpty()) return null
+        o.fileIdx?.let { idx ->
+            val byIndex = videos.firstOrNull { it["id"]?.jsonPrimitive?.intOrNull == idx + 1 }
+            if (byIndex != null) return idx + 1
+        }
+        val biggest = videos.maxByOrNull { it["bytes"]?.jsonPrimitive?.longOrNull ?: 0L }
+        return biggest?.get("id")?.jsonPrimitive?.intOrNull
+    }
+
+    private suspend fun realDebridDownload(o: StreamOption, cfg: AppConfig, onStatus: (String) -> Unit): Resolution {
+        val token = cfg.debridToken
+        val magnet = o.magnet ?: o.hash?.let { "magnet:?xt=urn:btih:$it" }
+            ?: return Resolution(null, "Falta el enlace magnet de esta fuente.")
+        val (addCode, addBody) = rdPost("/torrents/addMagnet", token, mapOf("magnet" to magnet))
+        if (addCode !in 200..299) return rdProblem(addCode, addBody)
+        val id = Net.parser.parseToJsonElement(addBody).jsonObject["id"]?.jsonPrimitive?.contentOrNull
+            ?: return Resolution(null, "Real-Debrid no ha aceptado la fuente.")
+
+        var selected = false
+        var noSeedPolls = 0
+        var lastProgress = 0
+        // Unos 4 minutos: 80 vueltas de 3 segundos.
+        repeat(80) { attempt ->
+            val (code, body) = rdGet("/torrents/info/$id", token)
+            if (code !in 200..299) return rdProblem(code, body)
+            val info = Net.parser.parseToJsonElement(body).jsonObject
+            val status = info["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val progress = info["progress"]?.jsonPrimitive?.intOrNull ?: 0
+            lastProgress = progress
+            when (status) {
+                "waiting_files_selection" -> {
+                    if (!selected) {
+                        val files = info["files"]?.jsonArray?.map { it.jsonObject }.orEmpty()
+                        val fileId = pickDownloadFile(files, o)
+                        if (fileId == null) {
+                            rdDelete(id, token)
+                            return Resolution(null, "No encuentro el vídeo dentro de esta fuente.")
+                        }
+                        val (selectCode, selectBody) = rdPost("/torrents/selectFiles/$id", token, mapOf("files" to fileId.toString()))
+                        if (selectCode !in 200..299) {
+                            rdDelete(id, token)
+                            return rdProblem(selectCode, selectBody)
+                        }
+                        selected = true
+                        onStatus("Real-Debrid ha empezado a descargarla…")
+                    }
+                }
+                "downloaded" -> {
+                    val link = info["links"]?.jsonArray?.firstOrNull()?.jsonPrimitive?.contentOrNull
+                        ?: return Resolution(null, "Real-Debrid no ha dado el enlace del vídeo.")
+                    val (unCode, unBody) = rdPost("/unrestrict/link", token, mapOf("link" to link))
+                    if (unCode !in 200..299) return rdProblem(unCode, unBody)
+                    val download = Net.parser.parseToJsonElement(unBody).jsonObject["download"]?.jsonPrimitive?.contentOrNull
+                        ?: return Resolution(null, "Real-Debrid no ha dado el enlace de descarga.")
+                    return Resolution(download)
+                }
+                "magnet_error", "error", "virus", "dead" -> {
+                    rdDelete(id, token)
+                    return Resolution(null, "Real-Debrid no puede descargar esta fuente ($status).", notCached = true)
+                }
+                "downloading" -> {
+                    val seeders = info["seeders"]?.jsonPrimitive?.intOrNull ?: -1
+                    val speed = info["speed"]?.jsonPrimitive?.longOrNull ?: 0L
+                    if (progress == 0 && seeders == 0) noSeedPolls++ else noSeedPolls = 0
+                    if (noSeedPolls >= 8) {
+                        rdDelete(id, token)
+                        return Resolution(null, "Esta fuente no tiene semillas: no se puede descargar.", notCached = true)
+                    }
+                    onStatus("Descargando en Real-Debrid: $progress %" + if (speed > 0) " · ${speedText(speed)}" else "")
+                }
+                "queued", "magnet_conversion", "compressing", "uploading" ->
+                    onStatus("Real-Debrid la tiene en cola (${(attempt + 1) * 3} s)…")
+                else -> {}
+            }
+            delay(3_000)
+        }
+        // No se borra: sigue descargándose en Real-Debrid y la próxima vez ya estará en caché.
+        return Resolution(
+            null,
+            "Real-Debrid sigue descargándola ($lastProgress %). Vuelve a pulsar Reproducir en unos minutos: estará lista.",
+            notCached = true,
+        )
     }
 
     private suspend fun realDebridPack(o: StreamOption, cfg: AppConfig): Resolution {

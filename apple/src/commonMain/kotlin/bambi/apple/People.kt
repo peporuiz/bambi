@@ -183,7 +183,8 @@ fun PersonScreen(person: Person, config: AppConfig, onOpen: (Poster) -> Unit, on
     val layout = appLayout()
     val pad = layout.pad
     Box(Modifier.fillMaxSize().background(AppColors.Background)) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(top = (if (layout.compact) 64.dp else 84.dp) + topInset(), bottom = 64.dp + bottomInset())) {
+        val pageScroll = rememberScrollState()
+        Column(Modifier.fillMaxSize().verticalScroll(pageScroll).padding(top = (if (layout.compact) 64.dp else 84.dp) + topInset(), bottom = 64.dp + bottomInset())) {
             val photoBox: @Composable () -> Unit = {
                 Box(
                     Modifier
@@ -275,11 +276,18 @@ fun PersonScreen(person: Person, config: AppConfig, onOpen: (Poster) -> Unit, on
                 }
             }
         }
-        BambiButton(
-            text = "‹  Atrás",
-            onClick = onBack,
-            modifier = Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = 8.dp + topInset()),
-        )
+        // Solo se ve arriba del todo: al bajar se desvanece (también se puede volver deslizando desde el borde izquierdo).
+        val backAlpha = (1f - pageScroll.value / 140f).coerceIn(0f, 1f)
+        if (backAlpha > 0.03f) {
+            BambiButton(
+                text = "‹  Atrás",
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 12.dp, top = 8.dp + topInset())
+                    .graphicsLayer { alpha = backAlpha },
+            )
+        }
     }
 }
 
