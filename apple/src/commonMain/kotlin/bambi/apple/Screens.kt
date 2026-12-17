@@ -693,6 +693,8 @@ fun DetailScreen(
     var episodes by remember(base) { mutableStateOf<List<TmdbEpisodeDto>?>(null) }
     var episodesError by remember(base) { mutableStateOf<String?>(null) }
     var selected by remember(base) { mutableStateOf<TmdbEpisodeDto?>(null) }
+    // Episodio que hay que dejar elegido al cargar una temporada nueva (al pasar al siguiente desde el reproductor).
+    var pendingEpisode by remember(base) { mutableStateOf<Int?>(null) }
     var panelOpen by remember(base) { mutableStateOf(false) }
     var message by remember(base) { mutableStateOf<String?>(null) }
     var busy by remember(base) { mutableStateOf(false) }
@@ -735,7 +737,8 @@ fun DetailScreen(
             try {
                 val list = Repo.episodes(base.id, season, config.tmdbKey)
                 episodes = list
-                val wanted = saved?.takeIf { it.season == season }?.episode
+                val wanted = pendingEpisode ?: saved?.takeIf { it.season == season }?.episode
+                pendingEpisode = null
                 selected = list.firstOrNull { it.episode_number == wanted } ?: list.firstOrNull()
             } catch (e: CancellationException) {
                 throw e
@@ -808,6 +811,72 @@ fun DetailScreen(
 
     var fromStart by remember(base) { mutableStateOf(false) }
 
+    // Quién abre el reproductor con una fuente: se rellena justo debajo, porque "siguiente episodio" y "reproducir" se llaman entre sí.
+    var playOptionLater: (StreamOption) -> Unit = {}
+
+    /** El episodio que viene después de [episode] (el siguiente de la temporada o el primero de la temporada siguiente). */
+    suspend fun nextAfter(seasonNumber: Int, episode: Int): Pair<Int, TmdbEpisodeDto>? {
+        val sameSeason = if (seasonNumber == season) episodes else Repo.quiet { Repo.episodes(base.id, seasonNumber, config.tmdbKey) }
+        sameSeason?.firstOrNull { it.episode_number > episode }?.let { return seasonNumber to it }
+        val nextSeason = detail?.seasons?.filter { it > seasonNumber }?.minOrNull() ?: return null
+        val list = Repo.quiet { Repo.episodes(base.id, nextSeason, config.tmdbKey) } ?: return null
+        return list.firstOrNull()?.let { nextSeason to it }
+    }
+
+    /** "T2 · E6" si hay un episodio después de este (sin esperar a internet: la temporada siguiente se da por empezar en E1). */
+    fun nextLabelFor(seasonNumber: Int, episode: Int): String {
+        val inSeason = (if (seasonNumber == season) episodes else null)?.firstOrNull { it.episode_number > episode }
+        if (inSeason != null) return "T$seasonNumber · E${inSeason.episode_number}"
+        val nextSeason = detail?.seasons?.filter { it > seasonNumber }?.minOrNull()
+        return if (nextSeason != null) "T$nextSeason · E1" else ""
+    }
+
+    /** Se pulsó "Siguiente episodio" en el reproductor: busca sus fuentes y lo abre en el mismo reproductor. */
+    fun playNext(from: Req) {
+        val fromSeason = from.season
+        val fromEpisode = from.episode
+        if (fromSeason == null || fromEpisode == null) return
+        scope.launch {
+            val next = nextAfter(fromSeason, fromEpisode)
+            if (next == null) {
+                PlaybackHub.notice("No hay más episodios.")
+                return@launch
+            }
+            val (nextSeason, nextEpisode) = next
+            val nextReq = Req(nextSeason, nextEpisode.episode_number)
+            val imdb = detail?.imdbId
+            if (imdb == null || config.debridToken.isBlank()) {
+                PlaybackHub.notice("Faltan datos para buscar fuentes del siguiente episodio.")
+                return@launch
+            }
+            val list = try {
+                loaded[nextReq] ?: Repo.streams(
+                    imdb, nextReq.season, nextReq.episode, config.debridService, config.debridToken,
+                    config.spanishFirst || config.spanishOnly,
+                ).also { loaded[nextReq] = it }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                PlaybackHub.notice(Repo.explain(e))
+                return@launch
+            }
+            val best = Repo.sortSources(list, config).firstOrNull()
+            if (best == null) {
+                PlaybackHub.notice("No encuentro fuentes para T$nextSeason · E${nextEpisode.episode_number}.")
+                return@launch
+            }
+            // La ficha también se queda en el episodio nuevo, para cuando vuelvas.
+            if (nextSeason != season) {
+                pendingEpisode = nextEpisode.episode_number
+                season = nextSeason
+            } else {
+                selected = episodes?.firstOrNull { it.episode_number == nextEpisode.episode_number } ?: selected
+            }
+            panelReq = nextReq
+            playOptionLater(best)
+        }
+    }
+
     fun playOption(option: StreamOption) {
         val req = panelReq ?: Req(null, null)
         val episodeInfo = episodes?.firstOrNull { it.episode_number == req.episode }?.takeIf { base.isTv }
@@ -835,6 +904,8 @@ fun DetailScreen(
                     recapEndMs = markers.recapEndMs,
                     introStartMs = markers.introStartMs,
                     introEndMs = markers.introEndMs,
+                    creditsStartMs = markers.creditsStartMs,
+                    nextLabel = nextLabelFor(req.season, req.episode),
                 )
                 val none = markers.recapEndMs < 0 && markers.introEndMs < 0
                 if (none && config.skipFallback) options = options.copy(fallbackSkipSec = config.skipIntroSeconds)
@@ -849,13 +920,14 @@ fun DetailScreen(
                 if (base.isTv && req.season != null && req.episode != null) {
                     scope.launch {
                         val refined = SkipMarkers.fetch(base.id, req.season, req.episode, durationMs = duration, timeoutMs = 6_000)
-                        val hasData = refined.recapEndMs >= 0 || refined.introEndMs >= 0
+                        val hasData = refined.recapEndMs >= 0 || refined.introEndMs >= 0 || refined.creditsStartMs >= 0
                         if (hasData) {
                             val updated = sent.copy(
                                 recapStartMs = refined.recapStartMs,
                                 recapEndMs = refined.recapEndMs,
                                 introStartMs = refined.introStartMs,
                                 introEndMs = refined.introEndMs,
+                                creditsStartMs = refined.creditsStartMs,
                                 fallbackSkipSec = 0,
                             )
                             PlaybackHub.sendPlan?.invoke(optionsToJson(updated))
@@ -863,10 +935,12 @@ fun DetailScreen(
                     }
                 }
             }
+            PlaybackHub.onNext = { playNext(req) }
             message = ExternalPlayer.open(option.url, config.player, base.title, options)
             launching = false
         }
     }
+    playOptionLater = ::playOption
 
     fun playBest(req: Req) {
         playing = true

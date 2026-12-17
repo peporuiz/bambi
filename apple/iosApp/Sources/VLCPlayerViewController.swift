@@ -15,6 +15,9 @@ struct PlaybackPlan {
     var recap: (start: Int, end: Int)?
     var intro: (start: Int, end: Int)?
     var fallbackSkipSec = 0
+    /// Cuándo empiezan los títulos de crédito (-1 = no se sabe) y cómo se llama el episodio siguiente ("" = no hay).
+    var creditsStart = -1
+    var nextLabel = ""
     var subtitle = ""
     var audioLang = "es"
     var subsFallback = true
@@ -38,6 +41,8 @@ struct PlaybackPlan {
         let introEnd = number("introEndMs", -1)
         if introStart >= 0, introEnd > introStart { plan.intro = (introStart, introEnd) }
         plan.fallbackSkipSec = max(0, number("fallbackSkipSec", 0))
+        plan.creditsStart = number("creditsStartMs", -1)
+        plan.nextLabel = (object["nextLabel"] as? String) ?? ""
         plan.subtitle = (object["subtitle"] as? String) ?? ""
         plan.audioLang = (object["audioLang"] as? String) ?? "es"
         plan.subsFallback = (object["subsFallback"] as? NSNumber)?.boolValue ?? true
@@ -149,15 +154,17 @@ private final class SkipSlot {
 /// Los controles son propios (no los de VLC), con el aspecto de Netflix.
 final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestureRecognizerDelegate {
     private let url: URL
-    private let titleText: String
+    private var titleText: String
     private var plan: PlaybackPlan
     private let player = VLCMediaPlayer()
-    private let media: VLCMedia
+    private var media: VLCMedia
 
     /// Kotlin se entera de por dónde va el vídeo (posición y duración en milisegundos).
     var onProgress: ((Int, Int) -> Void)?
     /// Kotlin se entera de cuánto dura el vídeo para afinar los tiempos de saltar.
     var onDuration: ((Int) -> Void)?
+    /// Kotlin busca el siguiente episodio y lo manda con `switchTo`.
+    var onNext: (() -> Void)?
 
     private let videoView = UIView()
     private let controls = UIView()
@@ -175,6 +182,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
     private let skipStack = UIStackView()
+    private var nextButton = UIButton(type: .system)
+    private var nextVisible = false
+    private var nextBusy = false
     private let toastContainer = UIView()
     private let toastLabel = UILabel()
     private var toastWork: DispatchWorkItem?
@@ -608,11 +618,135 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         introSlot = SkipSlot(button: makeSkipButton(title: "Saltar introducción"))
         fixedSlot = SkipSlot(button: makeSkipButton(title: "Saltar introducción"))
         for slot in [recapSlot!, introSlot!, fixedSlot!] { skipStack.addArrangedSubview(slot.button) }
+        nextButton = makeNextButton()
+        skipStack.addArrangedSubview(nextButton)
+    }
+
+    // MARK: - Siguiente episodio
+
+    /// Botón blanco "Siguiente episodio" como el de Netflix: sale cuando empiezan los créditos y se queda hasta el final.
+    private func makeNextButton() -> UIButton {
+        var config = UIButton.Configuration.filled()
+        config.title = "Siguiente episodio"
+        config.subtitle = plan.nextLabel
+        config.image = UIImage(systemName: "forward.end.fill")
+        config.imagePadding = 12
+        config.titleAlignment = .leading
+        config.cornerStyle = .capsule
+        config.baseBackgroundColor = .white
+        config.baseForegroundColor = .black
+        config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 22, bottom: 12, trailing: 24)
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var updated = attributes
+            updated.font = UIFont.systemFont(ofSize: 16, weight: .heavy)
+            return updated
+        }
+        config.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+            var updated = attributes
+            updated.font = UIFont.systemFont(ofSize: 12, weight: .semibold)
+            return updated
+        }
+        let button = UIButton(configuration: config)
+        button.alpha = 0
+        button.isHidden = true
+        addPressFeedback(button)
+        button.addTarget(self, action: #selector(nextTapped), for: .touchUpInside)
+        return button
+    }
+
+    /// Desde cuándo se enseña el botón: los créditos (si hay dato fiable), o el último minuto del vídeo.
+    private func nextStartMs() -> Int? {
+        guard !plan.nextLabel.isEmpty else { return nil }
+        let total = Int(media.length.intValue)
+        if plan.creditsStart > 0, total <= 0 || plan.creditsStart >= total / 2 { return plan.creditsStart }
+        if total > 180_000 { return total - 60_000 }
+        return nil
+    }
+
+    private func updateNextButton(elapsedMs: Int, force: Bool = false) {
+        guard let start = nextStartMs() else {
+            setNextVisible(false)
+            return
+        }
+        setNextVisible(force || elapsedMs >= start)
+    }
+
+    private func setNextVisible(_ show: Bool) {
+        guard show != nextVisible else { return }
+        nextVisible = show
+        if show { nextButton.isHidden = false }
+        UIView.animate(withDuration: 0.3, animations: { self.nextButton.alpha = show ? 1 : 0 }) { _ in
+            if !self.nextVisible { self.nextButton.isHidden = true }
+        }
+    }
+
+    private func resetNextButton() {
+        nextBusy = false
+        nextButton.isEnabled = true
+        nextButton.configuration?.title = "Siguiente episodio"
+        nextButton.configuration?.subtitle = plan.nextLabel
+    }
+
+    @objc private func nextTapped() {
+        guard !nextBusy else { return }
+        nextBusy = true
+        nextButton.isEnabled = false
+        nextButton.configuration?.title = "Buscando…"
+        // El episodio que se deja se da por visto (Kotlin guarda "el siguiente" como lo próximo por ver).
+        reportProgress(finished: true)
+        onNext?()
+    }
+
+    /// Kotlin avisa de algo (por ejemplo, que no hay más episodios): se enseña y el botón vuelve a poder pulsarse.
+    func handleNotice(_ text: String) {
+        toast(text, seconds: 4)
+        if nextBusy { resetNextButton() }
+    }
+
+    /// Cambia al episodio siguiente dentro del mismo reproductor, sin cerrar la pantalla.
+    func switchTo(url newURL: URL, title: String, plan newPlan: PlaybackPlan) {
+        player.stop()
+        titleText = title
+        titleLabel.text = title
+        subtitleLabel.text = newPlan.subtitle
+        subtitleLabel.isHidden = newPlan.subtitle.isEmpty
+        media = VLCMedia(url: newURL)
+
+        started = false
+        lastTime = -1
+        stalledTicks = 0
+        tick = 0
+        resumeApplied = newPlan.startMs <= 0
+        seekTries = 0
+        durationReported = false
+        tracksChosen = false
+        tracksTries = 0
+        for slot in [recapSlot!, introSlot!, fixedSlot!] {
+            slot.startMs = -1
+            slot.endMs = -1
+            slot.fixedJumpSec = nil
+            slot.dismissed = false
+            slot.visible = false
+            slot.visibleTicks = 0
+            slot.button.alpha = 0
+            slot.button.isHidden = true
+        }
+        nextVisible = false
+        nextButton.alpha = 0
+        nextButton.isHidden = true
+        applyPlan(newPlan)
+        resetNextButton()
+
+        setLoading(true)
+        setControls(visible: true)
+        player.media = media
+        player.play()
     }
 
     /// Aplica los tiempos de saltar (al abrir, y otra vez si Kotlin manda unos más ajustados a esta versión del vídeo).
     func applyPlan(_ newPlan: PlaybackPlan) {
         plan = newPlan
+        if !nextBusy { nextButton.configuration?.subtitle = newPlan.nextLabel }
         if let recap = newPlan.recap {
             recapSlot.startMs = recap.start
             recapSlot.endMs = recap.end
@@ -825,7 +959,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         lastTime = now
 
         applyResumeIfNeeded(now: Int(now))
-        if started && resumeApplied { updateSkipButtons(elapsedMs: Int(now)) }
+        if started && resumeApplied {
+            updateSkipButtons(elapsedMs: Int(now))
+            updateNextButton(elapsedMs: Int(now))
+        }
         if started { chooseTracksIfNeeded() }
 
         let total = Int(media.length.intValue)
@@ -959,6 +1096,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
                 self.showError()
             case .ended:
                 self.setLoading(false)
+                self.updateNextButton(elapsedMs: Int.max, force: true)
                 self.reportProgress(finished: true)
                 self.setControls(visible: true)
             default:

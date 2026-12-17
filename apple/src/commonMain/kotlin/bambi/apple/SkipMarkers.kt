@@ -21,6 +21,7 @@ object SkipMarkers {
     private data class Response(
         val intro: List<Segment> = emptyList(),
         val recap: List<Segment> = emptyList(),
+        val credits: List<Segment> = emptyList(),
     )
 
     private val cache = mutableMapOf<String, PlayOptions>()
@@ -55,6 +56,7 @@ object SkipMarkers {
                 recapEndMs = recap?.second ?: -1,
                 introStartMs = intro?.first ?: -1,
                 introEndMs = intro?.second ?: -1,
+                creditsStartMs = pickCredits(response.credits) ?: -1,
             )
             cache[key] = found
             found
@@ -69,6 +71,13 @@ object SkipMarkers {
             PlayOptions()
         }
     }
+
+    /** Cuándo empiezan los títulos de crédito del final: el primer tramo que empieza pasados los 5 minutos. */
+    private fun pickCredits(list: List<Segment>): Int? =
+        list.mapNotNull { it.startMs }
+            .filter { it in 300_000 until Int.MAX_VALUE.toLong() }
+            .minOrNull()
+            ?.toInt()
 
     /** Se queda con el primer tramo razonable: tiene principio y fin, y dura entre 3 segundos y 8 minutos. */
     private fun pick(list: List<Segment>): Pair<Int, Int>? {

@@ -76,6 +76,10 @@ data class PlayOptions(
     val recapEndMs: Int = -1,
     val introStartMs: Int = -1,
     val introEndMs: Int = -1,
+    /** Cuándo empiezan los títulos de crédito del final (-1 = no se sabe: el botón sale en el último minuto). */
+    val creditsStartMs: Int = -1,
+    /** "T2 · E6": el episodio que viene después (vacío = no hay siguiente, no se enseña el botón). */
+    val nextLabel: String = "",
     /** Salto fijo en segundos cuando no hay datos de la serie (0 = no ofrecerlo). */
     val fallbackSkipSec: Int = 0,
     /** Segunda línea bajo el título: "T2 · E5 · Nombre del episodio". */
@@ -102,6 +106,20 @@ object PlaybackHub {
 
     /** Lo pone la parte Swift: recibe opciones nuevas (JSON de [PlayOptions]) para el vídeo que se está viendo. */
     var sendPlan: ((String) -> Unit)? = null
+
+    /** Lo llama el reproductor al pulsar "Siguiente episodio". */
+    var onNext: (() -> Unit)? = null
+
+    /** Lo pone la parte Swift: enseña un aviso corto en el reproductor (por ejemplo, "No hay más episodios"). */
+    var sendNotice: ((String) -> Unit)? = null
+
+    fun requestNext() {
+        onNext?.invoke()
+    }
+
+    fun notice(text: String) {
+        sendNotice?.invoke(text)
+    }
 
     fun report(positionMs: Long, durationMs: Long) {
         listener?.invoke(positionMs, durationMs)
