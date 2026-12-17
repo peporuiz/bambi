@@ -135,9 +135,22 @@ data class StreamOption(
     val seeds: Int? = null,
     /** Idioma del audio según lo que se deduce del título (ver [classifyLanguage]). */
     val lang: SourceLang = SourceLang.OTHER,
-    /** Buscador de donde sale la fuente (MejorTorrent, Wolfmax4k, EXT…). */
+    /** Web de donde sale la fuente (MejorTorrent, Wolfmax4k, EXT…). */
     val provider: String = "",
+    /** Buscador de la app que la ha encontrado (Torrentio, Peerflix, Knaben…): cada uno tiene su sección. */
+    val section: String = "",
+    /** Hash del torrent en minúsculas, si se conoce: sirve para quitar repetidos y saber qué está en caché. */
+    val hash: String? = null,
+    val fileIdx: Int? = null,
+    /** Magnet del torrent (solo en los packs de temporada). */
+    val magnet: String? = null,
+    /** Pack de temporada: hay que elegir este capítulo dentro (solo se sabe hacer con Real-Debrid). */
+    val packSeason: Int? = null,
+    val packEpisode: Int? = null,
 ) {
+    /** Identifica la fuente para descartarla y para quitar repetidos (nunca lleva claves). */
+    val key: String get() = hash?.let { "$it:${fileIdx ?: 0}" } ?: ("u" + url.hashCode().toString(16))
+
     /** Audio en castellano (lo único que cuenta para "Solo castellano" y "Castellano primero"). */
     val spanish: Boolean get() = lang == SourceLang.CASTELLANO
 
@@ -470,29 +483,6 @@ object Repo {
     suspend fun episodes(tvId: Int, season: Int, key: String): List<TmdbEpisodeDto> =
         Net.tmdb.tvSeason(tvId, season, key).episodes
 
-    /**
-     * Fuentes para un título. Torrentio, con la clave de Real-Debrid en la ruta, devuelve enlaces
-     * que Real-Debrid convierte en descarga directa; basta con pasárselos a un reproductor.
-     */
-    suspend fun streams(
-        imdbId: String,
-        season: Int?,
-        episode: Int?,
-        debridService: String,
-        debridToken: String,
-        spanishBoost: Boolean = false,
-    ): List<StreamOption> {
-        val type = if (season != null && episode != null) "series" else "movie"
-        val id = if (type == "series") "$imdbId:$season:$episode" else imdbId
-        val service = Debrid.of(debridService).id
-        // "language=spanish" hace que Torrentio ponga primero las versiones en español (MejorTorrent, Wolfmax4k…).
-        val config = (if (spanishBoost) "language=spanish|" else "") + service + "=" + encodeUrl(debridToken)
-        val response = Net.torrentio.streamsWithConfig(config, type, id)
-        return response.streams
-            .filter { !it.url.isNullOrBlank() }
-            .map { s -> parseStream(s.name, s.title.ifBlank { s.description.orEmpty() }, s.url.orEmpty()) }
-    }
-
     private val SIZE_REGEX = Regex("(\\d+(?:[.,]\\d+)?)\\s*(GB|MB)", RegexOption.IGNORE_CASE)
     private val CACHED_REGEX = Regex("\\[[A-Za-z0-9_]+\\+\\]")
 
@@ -504,7 +494,7 @@ object Repo {
         return digits.toIntOrNull()
     }
 
-    private fun parseStream(name: String, title: String, url: String): StreamOption {
+    internal fun parseStream(name: String, title: String, url: String): StreamOption {
         val text = "$name $title"
         val (lang, provider) = classifyLanguage(name, title)
         val sizeMatch = SIZE_REGEX.find(title)
@@ -557,7 +547,9 @@ object Repo {
             q.rank < preferred.rank -> q.rank
             else -> -q.rank
         }
+        val broken = BrokenSources.keys
         return list
+            .filter { it.key !in broken }
             .filter { !spanishOnly || it.spanish }
             .filter { !cfg.onlyCached || it.cached }
             .filter { showAll || !isExcluded(it, cfg) }
@@ -565,6 +557,8 @@ object Repo {
                 compareByDescending<StreamOption> { it.cached }
                     .thenByDescending { cfg.spanishFirst && it.spanish }
                     .thenByDescending { score(it.quality) }
+                    // A igual calidad, la de más tamaño (suele traer mejor imagen y sonido).
+                    .thenByDescending { it.sizeGb ?: 0.0 }
                     .thenByDescending { it.seeds ?: 0 },
             )
     }

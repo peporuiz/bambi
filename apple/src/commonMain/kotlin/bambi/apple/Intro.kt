@@ -122,6 +122,9 @@ private val PopOrder = intArrayOf(4, 1, 0, 3, 2, 5)
 private val CompositionCenter = Offset(628f, 670f)
 private const val COMPOSITION_HEIGHT = 865f
 
+/** Lo que mide de ancho lo importante de la escena (palomitas y letras, de la x 242 a la 1015) con un poco de aire. */
+private const val COMPOSITION_WIDTH = 800f
+
 
 
 /** Piezas de la animación (gato, cola, letras y palomitas), cargadas de los recursos. */
@@ -382,12 +385,16 @@ private fun DrawScope.drawScene(
     }
     if (images == null) return
 
-    val unit = size.height * 0.82f / COMPOSITION_HEIGHT
+    // Se ajusta a la pantalla: ocupa el 82 % del alto, pero nunca más del 92 % del ancho. En un iPhone en vertical
+    // (alto y estrecho) manda el ancho, así BAMBI se ve entero; en un iPad en horizontal manda el alto, como antes.
+    val unit = min(size.height * 0.82f / COMPOSITION_HEIGHT, size.width * 0.92f / COMPOSITION_WIDTH)
+    // El gato cae desde fuera de la pantalla: en pantallas altas hay que subir más el punto de partida.
+    val drop = max(900f, size.height / unit / 2f + 170f)
     withTransform({
         translate(center.x - CompositionCenter.x * unit, center.y - CompositionCenter.y * unit)
         scale(unit, unit, Offset.Zero)
     }) {
-        drawCat(t, CatPose.at(t), images, ribbon)
+        drawCat(t, CatPose.at(t, drop), images, ribbon)
         drawLetters(t, images)
     }
 
@@ -425,7 +432,7 @@ private class CatPose(
         private const val FALL_FROM = 60f
         const val LAND = 460f
 
-        fun at(t: Float): CatPose {
+        fun at(t: Float, drop: Float = 900f): CatPose {
             // 1. Su sombra crece en el suelo y el gato cae desde arriba, algo girado y estirado por la velocidad.
             val fall = segment(t, FALL_FROM, LAND)
             val falling = fall.pow(3)
@@ -440,7 +447,7 @@ private class CatPose(
             val idle = segment(t, LAND + 920f, LAND + 1_820f)
             return CatPose(
                 dx = -120f * (1f - fall),
-                dy = -900f * (1f - falling) + hop,
+                dy = -drop * (1f - falling) + hop,
                 tilt = -28f * (1f - falling),
                 scaleX = (1f - stretch * 0.6f) * (1f + squash * 0.8f),
                 scaleY = (1f + stretch) * (1f - squash),

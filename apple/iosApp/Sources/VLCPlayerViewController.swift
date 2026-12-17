@@ -152,6 +152,65 @@ private final class SkipSlot {
 
 /// Reproductor de vídeo integrado en Bambi (motor VLC): abre MKV, MP4, subtítulos y varias pistas de audio.
 /// Los controles son propios (no los de VLC), con el aspecto de Netflix.
+/// Una fila del panel de pistas: marca roja si es la elegida, idioma en negrita y, debajo, el nombre que da el vídeo.
+private final class TrackRow: UIControl {
+    private let box = UIStackView()
+
+    init(title: String, detail: String?, selected: Bool, accent: UIColor) {
+        super.init(frame: .zero)
+        let check = UIImageView(image: UIImage(
+            systemName: "checkmark",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .heavy)
+        ))
+        check.tintColor = accent
+        check.contentMode = .center
+        check.isHidden = !selected
+        check.translatesAutoresizingMaskIntoConstraints = false
+        check.widthAnchor.constraint(equalToConstant: 30).isActive = true
+
+        let name = UILabel()
+        name.text = title
+        name.textColor = selected ? .white : UIColor.white.withAlphaComponent(0.92)
+        name.font = .systemFont(ofSize: 20, weight: selected ? .heavy : .semibold)
+        name.numberOfLines = 0
+
+        let texts = UIStackView(arrangedSubviews: [name])
+        texts.axis = .vertical
+        texts.spacing = 2
+        if let detail = detail, !detail.isEmpty {
+            let small = UILabel()
+            small.text = detail
+            small.textColor = UIColor.white.withAlphaComponent(0.55)
+            small.font = .systemFont(ofSize: 14, weight: .regular)
+            small.numberOfLines = 0
+            texts.addArrangedSubview(small)
+        }
+
+        box.axis = .horizontal
+        box.alignment = .center
+        box.spacing = 10
+        box.isUserInteractionEnabled = false
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.addArrangedSubview(check)
+        box.addArrangedSubview(texts)
+        addSubview(box)
+        NSLayoutConstraint.activate([
+            box.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            box.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            box.topAnchor.constraint(equalTo: topAnchor, constant: 9),
+            box.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) no se usa")
+    }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.55 : 1 }
+    }
+}
+
 final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, UIGestureRecognizerDelegate {
     private let url: URL
     private var titleText: String
@@ -210,6 +269,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var tracksChosen = false
     private var tracksTries = 0
     private var speedLabel = "1×"
+    private var tracksPanel: UIView?
+    private var panelTap: UITapGestureRecognizer?
+    private var panelStack: UIStackView?
 
     /// Cuántas pasadas del reloj (0,5 s cada una) se queda un botón de saltar si no se pulsa: 10 segundos.
     private let skipVisibleTicks = 20
@@ -281,6 +343,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     /// Los toques sobre botones y la barra son de ellos, no de los gestos de la pantalla.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // Con el panel de pistas abierto, solo cuenta el toque en una zona sin texto (cierra el panel).
+        if tracksPanel != nil && gestureRecognizer !== panelTap { return false }
         var current: UIView? = touch.view
         while let item = current {
             if item is UIControl { return false }
@@ -430,22 +494,23 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         controls.addSubview(top)
 
         // Centro: -10 s, reproducir/pausa, +10 s (se esconden mientras carga, para no pisar la rueda).
-        backButton.setImage(symbol("gobackward.10", size: 42), for: .normal)
+        backButton.setImage(symbol("gobackward.10", size: 34), for: .normal)
         backButton.addTarget(self, action: #selector(back10), for: .touchUpInside)
-        playButton.setImage(symbol("pause.fill", size: 62), for: .normal)
+        playButton.setImage(symbol("pause.fill", size: 48), for: .normal)
         playButton.addTarget(self, action: #selector(togglePlay), for: .touchUpInside)
-        forwardButton.setImage(symbol("goforward.10", size: 42), for: .normal)
+        forwardButton.setImage(symbol("goforward.10", size: 34), for: .normal)
         forwardButton.addTarget(self, action: #selector(forward10), for: .touchUpInside)
-        styleBig(backButton, side: 84)
-        styleBig(playButton, side: 104)
-        styleBig(forwardButton, side: 84)
+        styleBig(backButton, side: 64)
+        styleBig(playButton, side: 78)
+        styleBig(forwardButton, side: 64)
 
         centerStack.addArrangedSubview(backButton)
         centerStack.addArrangedSubview(playButton)
         centerStack.addArrangedSubview(forwardButton)
         centerStack.axis = .horizontal
         centerStack.alignment = .center
-        centerStack.spacing = 36
+        // Como en Netflix: los tres iconos bien separados (más aún en iPad).
+        centerStack.spacing = UIDevice.current.userInterfaceIdiom == .pad ? 110 : 76
         centerStack.translatesAutoresizingMaskIntoConstraints = false
         controls.addSubview(centerStack)
 
@@ -478,11 +543,9 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             },
         ])
         tracksButton = actionButton(title: "Audio y subtítulos", icon: "captions.bubble")
-        tracksButton.menu = UIMenu(children: [
-            UIDeferredMenuElement.uncached { [weak self] completion in
-                completion(self?.trackMenus() ?? [])
-            },
-        ])
+        // Abre un panel superpuesto con las pistas (como Netflix), no un menú desplegable.
+        tracksButton.showsMenuAsPrimaryAction = false
+        tracksButton.addTarget(self, action: #selector(showTracksPanel), for: .touchUpInside)
         // Los dos botones quedan centrados: un hueco flexible de igual tamaño a cada lado.
         let leftGap = UIView()
         let rightGap = UIView()
@@ -705,6 +768,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     /// Cambia al episodio siguiente dentro del mismo reproductor, sin cerrar la pantalla.
     func switchTo(url newURL: URL, title: String, plan newPlan: PlaybackPlan) {
+        closeTracksPanel(showControls: false)
         player.stop()
         titleText = title
         titleLabel.text = title
@@ -839,7 +903,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private func scheduleHide() {
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.player.isPlaying else { return }
+            guard let self = self, self.player.isPlaying, self.tracksPanel == nil else { return }
             self.setControls(visible: false)
         }
         hideWork = work
@@ -940,7 +1004,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         if icon != shownIcon {
             shownIcon = icon
             UIView.transition(with: playButton, duration: 0.18, options: [.transitionCrossDissolve, .allowUserInteraction]) {
-                self.playButton.setImage(self.symbol(icon, size: 62), for: .normal)
+                self.playButton.setImage(self.symbol(icon, size: 48), for: .normal)
             }
         }
 
@@ -1038,32 +1102,221 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         return true
     }
 
-    private func trackMenus() -> [UIMenuElement] {
-        [
-            UIMenu(title: "Audio", options: .displayInline, children: audioActions()),
-            UIMenu(title: "Subtítulos", options: .displayInline, children: subtitleActions()),
-        ]
+    // MARK: - Panel de audio y subtítulos (superpuesto, como Netflix)
+
+    private struct TrackEntry {
+        let index: Int32
+        let title: String
+        let detail: String?
     }
 
-    private func audioActions() -> [UIAction] {
+    /// Nombres de idiomas en español para las pistas (VLC los da en inglés: "Track 2 - [English]").
+    private func languageName(_ raw: String) -> String {
+        let table: [String: String] = [
+            "english": "Inglés", "spanish": "Español", "castilian": "Castellano", "french": "Francés",
+            "german": "Alemán", "italian": "Italiano", "portuguese": "Portugués", "japanese": "Japonés",
+            "korean": "Coreano", "chinese": "Chino", "russian": "Ruso", "catalan": "Catalán",
+            "arabic": "Árabe", "dutch": "Neerlandés", "polish": "Polaco", "turkish": "Turco",
+            "hindi": "Hindi", "swedish": "Sueco", "danish": "Danés", "norwegian": "Noruego",
+            "finnish": "Finlandés", "greek": "Griego", "hebrew": "Hebreo", "czech": "Checo",
+            "hungarian": "Húngaro", "romanian": "Rumano", "ukrainian": "Ucraniano", "thai": "Tailandés",
+            "indonesian": "Indonesio", "vietnamese": "Vietnamita", "undetermined": "Sin determinar",
+        ]
+        let key = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        return table[key] ?? raw
+    }
+
+    /// "Track 2 - [English]" → título "Inglés", detalle "Track 2 - [English]".
+    private func entry(name: String, index: Int32, disabledTitle: String?) -> TrackEntry {
+        if index < 0, let disabledTitle = disabledTitle { return TrackEntry(index: index, title: disabledTitle, detail: nil) }
+        var language: String?
+        if let open = name.firstIndex(of: "["), let close = name.firstIndex(of: "]"), open < close {
+            language = String(name[name.index(after: open)..<close])
+        } else if !name.lowercased().hasPrefix("track") {
+            language = name.components(separatedBy: " - ").last
+        }
+        if let language = language, !language.isEmpty {
+            let pretty = languageName(language.components(separatedBy: " ").first ?? language)
+            return TrackEntry(index: index, title: pretty == language.components(separatedBy: " ").first ? language : pretty, detail: name)
+        }
+        return TrackEntry(index: index, title: name, detail: nil)
+    }
+
+    private func audioEntries() -> [TrackEntry] {
         let names = (player.audioTrackNames as? [String]) ?? []
         let indexes = (player.audioTrackIndexes as? [NSNumber]) ?? []
-        if names.isEmpty { return [UIAction(title: "Sin pistas de audio todavía", attributes: .disabled, handler: { _ in })] }
-        return zip(names, indexes).map { name, index in
-            UIAction(title: name, state: player.currentAudioTrackIndex == index.int32Value ? .on : .off) { [weak self] _ in
-                self?.player.currentAudioTrackIndex = index.int32Value
-            }
+        return zip(names, indexes).map { entry(name: $0, index: $1.int32Value, disabledTitle: "Desactivado") }
+    }
+
+    private func subtitleEntries() -> [TrackEntry] {
+        let names = (player.videoSubTitlesNames as? [String]) ?? []
+        let indexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
+        return zip(names, indexes).map { entry(name: $0, index: $1.int32Value, disabledTitle: "Desactivados") }
+    }
+
+    @objc private func showTracksPanel() {
+        guard tracksPanel == nil else { return }
+        hideWork?.cancel()
+        pendingToggle?.cancel()
+
+        let panel = UIView()
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.backgroundColor = UIColor.black.withAlphaComponent(0.82)
+        panel.alpha = 0
+        view.addSubview(panel)
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            panel.topAnchor.constraint(equalTo: view.topAnchor),
+            panel.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+
+        let columns = UIStackView()
+        columns.distribution = .fillEqually
+        columns.spacing = 36
+        columns.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(columns)
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            columns.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 36),
+            columns.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -36),
+            columns.topAnchor.constraint(equalTo: guide.topAnchor, constant: 28),
+            columns.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -56),
+        ])
+        panelStack = columns
+
+        let hint = UILabel()
+        hint.text = "Toca una zona sin texto para volver a la película"
+        hint.textColor = UIColor.white.withAlphaComponent(0.55)
+        hint.font = .systemFont(ofSize: 14, weight: .medium)
+        hint.textAlignment = .center
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(hint)
+        NSLayoutConstraint.activate([
+            hint.centerXAnchor.constraint(equalTo: panel.centerXAnchor),
+            hint.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -18),
+        ])
+
+        // Un toque en cualquier sitio que no sea una fila cierra el panel.
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tracksPanelTapped))
+        tap.delegate = self
+        panel.addGestureRecognizer(tap)
+        panelTap = tap
+
+        tracksPanel = panel
+        fillTracksPanel()
+        layoutPanelAxis()
+
+        // Los controles se apartan mientras el panel está abierto.
+        UIView.animate(withDuration: 0.25) {
+            panel.alpha = 1
+            self.controls.alpha = 0
         }
     }
 
-    private func subtitleActions() -> [UIAction] {
-        let names = (player.videoSubTitlesNames as? [String]) ?? []
-        let indexes = (player.videoSubTitlesIndexes as? [NSNumber]) ?? []
-        if names.isEmpty { return [UIAction(title: "Este vídeo no tiene subtítulos", attributes: .disabled, handler: { _ in })] }
-        return zip(names, indexes).map { name, index in
-            UIAction(title: name, state: player.currentVideoSubTitleIndex == index.int32Value ? .on : .off) { [weak self] _ in
-                self?.player.currentVideoSubTitleIndex = index.int32Value
-            }
+    /// Llena las dos columnas con las pistas actuales (se vuelve a llamar al elegir, para mover la marca roja).
+    private func fillTracksPanel() {
+        guard let columns = panelStack else { return }
+        for item in columns.arrangedSubviews {
+            columns.removeArrangedSubview(item)
+            item.removeFromSuperview()
+        }
+        let audio = audioEntries()
+        let subtitles = subtitleEntries()
+        columns.addArrangedSubview(makeTrackColumn(
+            title: "Audio",
+            entries: audio,
+            current: player.currentAudioTrackIndex,
+            empty: "Sin pistas de audio todavía"
+        ) { [weak self] index in
+            self?.player.currentAudioTrackIndex = index
+            self?.fillTracksPanel()
+        })
+        columns.addArrangedSubview(makeTrackColumn(
+            title: "Subtítulos",
+            entries: subtitles,
+            current: player.currentVideoSubTitleIndex,
+            empty: "Este vídeo no tiene subtítulos"
+        ) { [weak self] index in
+            self?.player.currentVideoSubTitleIndex = index
+            self?.fillTracksPanel()
+        })
+    }
+
+    private func makeTrackColumn(title: String, entries: [TrackEntry], current: Int32,
+                                 empty: String, onPick: @escaping (Int32) -> Void) -> UIView {
+        let heading = UILabel()
+        heading.text = title
+        heading.textColor = .white
+        heading.font = .systemFont(ofSize: 26, weight: .heavy)
+
+        let rows = UIStackView()
+        rows.axis = .vertical
+        rows.spacing = 4
+        rows.translatesAutoresizingMaskIntoConstraints = false
+
+        if entries.isEmpty {
+            let none = UILabel()
+            none.text = empty
+            none.textColor = UIColor.white.withAlphaComponent(0.55)
+            none.font = .systemFont(ofSize: 16)
+            none.numberOfLines = 0
+            rows.addArrangedSubview(none)
+        }
+        for item in entries {
+            let row = TrackRow(title: item.title, detail: item.detail, selected: item.index == current, accent: netflixRed)
+            let index = item.index
+            row.addAction(UIAction { _ in onPick(index) }, for: .touchUpInside)
+            rows.addArrangedSubview(row)
+        }
+
+        let scroll = UIScrollView()
+        scroll.showsVerticalScrollIndicator = false
+        scroll.alwaysBounceVertical = true
+        scroll.addSubview(rows)
+        NSLayoutConstraint.activate([
+            rows.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            rows.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            rows.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            rows.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            rows.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+        ])
+
+        let column = UIStackView(arrangedSubviews: [heading, scroll])
+        column.axis = .vertical
+        column.spacing = 14
+        return column
+    }
+
+    /// Dos columnas una al lado de la otra con el móvil en horizontal o el iPad; una encima de otra con el móvil en vertical.
+    private func layoutPanelAxis() {
+        panelStack?.axis = view.bounds.width > view.bounds.height ? .horizontal : .vertical
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if tracksPanel != nil { layoutPanelAxis() }
+    }
+
+    @objc private func tracksPanelTapped() {
+        closeTracksPanel(showControls: true)
+    }
+
+    private func closeTracksPanel(showControls: Bool) {
+        guard let panel = tracksPanel else { return }
+        tracksPanel = nil
+        panelTap = nil
+        panelStack = nil
+        UIView.animate(withDuration: 0.2, animations: {
+            panel.alpha = 0
+        }, completion: { _ in
+            panel.removeFromSuperview()
+        })
+        if showControls {
+            controlsVisible = true
+            controls.isUserInteractionEnabled = true
+            UIView.animate(withDuration: 0.25) { self.controls.alpha = 1 }
+            scheduleHide()
         }
     }
 

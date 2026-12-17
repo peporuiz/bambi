@@ -56,6 +56,10 @@ data class AppConfig(
     val excludedHdr: Set<String> = emptySet(),
     /** Nombres de [com.shieldstream.tv.model.AudioCodec] excluidos. */
     val excludedAudio: Set<String> = emptySet(),
+    /** Buscadores de fuentes activos (los identificadores de [Sources.providers]). */
+    val providers: Set<String> = Sources.defaultProviders,
+    /** Direcciones de manifiesto de addons de Stremio (AIOStreams…), una por línea. */
+    val addonUrls: String = "",
 
     // Aplicación
     /** Reproduce al tocar un episodio (si no, solo lo selecciona). */

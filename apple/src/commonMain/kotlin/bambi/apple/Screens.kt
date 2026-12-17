@@ -697,13 +697,14 @@ fun DetailScreen(
     var pendingEpisode by remember(base) { mutableStateOf<Int?>(null) }
     var panelOpen by remember(base) { mutableStateOf(false) }
     var message by remember(base) { mutableStateOf<String?>(null) }
-    var busy by remember(base) { mutableStateOf(false) }
     var playing by remember(base) { mutableStateOf(false) }
     // Mientras se abre el reproductor (tiempos de saltar, etc.) los botones de reproducir quedan bloqueados.
     var launching by remember(base) { mutableStateOf(false) }
     var sourcesError by remember(base) { mutableStateOf<String?>(null) }
     var panelReq by remember(base) { mutableStateOf<Req?>(null) }
-    val loaded = remember(base) { mutableStateMapOf<Req, List<StreamOption>>() }
+    // Lo que han encontrado los buscadores de cada episodio (se va llenando según responden) y qué búsquedas ya han salido.
+    val loaded = remember(base) { mutableStateMapOf<Req, SourceResults>() }
+    val started = remember(base) { mutableSetOf<Req>() }
     var related by remember(base) { mutableStateOf<List<Poster>>(emptyList()) }
     var saga by remember(base) { mutableStateOf<List<Poster>>(emptyList()) }
     val scope = rememberCoroutineScope()
@@ -766,39 +767,52 @@ fun DetailScreen(
     fun reqFor(episode: TmdbEpisodeDto?): Req? =
         if (!base.isTv) Req(null, null) else episode?.let { Req(season, it.episode_number) }
 
-    fun fetch(req: Req, then: (List<StreamOption>) -> Unit = {}) {
+    /** Lanza los buscadores de [req] (si no están ya lanzados). false si faltan datos para buscar. */
+    fun startSearch(req: Req): Boolean {
         val imdb = detail?.imdbId
         if (imdb == null) {
             sourcesError = "No encuentro el identificador IMDb de este título."
-            playing = false
-            return
+            return false
         }
         if (config.debridToken.isBlank()) {
             sourcesError = "Falta la clave de tu servicio debrid. Añádela en Ajustes."
-            playing = false
-            return
+            return false
         }
-        val cached = loaded[req]
-        if (cached != null) {
-            sourcesError = null
-            then(cached)
-            playing = false
-            return
-        }
+        if (req in started) return true
+        started += req
+        sourcesError = null
+        val request = SearchRequest(base, imdb, req.season, req.episode, config)
         scope.launch {
-            busy = true
-            sourcesError = null
             try {
-                val list = Repo.streams(imdb, req.season, req.episode, config.debridService, config.debridToken, config.spanishFirst || config.spanishOnly)
-                loaded[req] = list
-                then(list)
+                Sources.search(request) { loaded[req] = it }
+                // Si no ha salido nada, la próxima vez se vuelve a buscar.
+                if (loaded[req]?.options.isNullOrEmpty()) started -= req
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                started -= req
                 sourcesError = Repo.explain(e)
             }
-            busy = false
-            playing = false
+        }
+        return true
+    }
+
+    /**
+     * Espera a que los buscadores respondan: todos, o (si ya hay alguna fuente) como mucho unos segundos. Los que
+     * tardan más siguen buscando y se ven en el panel de fuentes. null = no ha salido nada.
+     */
+    suspend fun awaitSources(req: Req, graceMs: Int = 9_000): SourceResults? {
+        var waited = 0
+        while (true) {
+            val r = loaded[req]
+            if (r != null) {
+                if (!r.pending) return r
+                if (r.options.isNotEmpty() && waited >= graceMs) return r
+            } else if (req !in started) {
+                return null
+            }
+            delay(200)
+            waited += 200
         }
     }
 
@@ -812,7 +826,7 @@ fun DetailScreen(
     var fromStart by remember(base) { mutableStateOf(false) }
 
     // Quién abre el reproductor con una fuente: se rellena justo debajo, porque "siguiente episodio" y "reproducir" se llaman entre sí.
-    var playOptionLater: (StreamOption) -> Unit = {}
+    var playOptionLater: (StreamOption, String) -> Unit = { _, _ -> }
 
     /** El episodio que viene después de [episode] (el siguiente de la temporada o el primero de la temporada siguiente). */
     suspend fun nextAfter(seasonNumber: Int, episode: Int): Pair<Int, TmdbEpisodeDto>? {
@@ -844,25 +858,21 @@ fun DetailScreen(
             }
             val (nextSeason, nextEpisode) = next
             val nextReq = Req(nextSeason, nextEpisode.episode_number)
-            val imdb = detail?.imdbId
-            if (imdb == null || config.debridToken.isBlank()) {
-                PlaybackHub.notice("Faltan datos para buscar fuentes del siguiente episodio.")
+            if (!startSearch(nextReq)) {
+                PlaybackHub.notice(sourcesError ?: "Faltan datos para buscar fuentes del siguiente episodio.")
                 return@launch
             }
-            val list = try {
-                loaded[nextReq] ?: Repo.streams(
-                    imdb, nextReq.season, nextReq.episode, config.debridService, config.debridToken,
-                    config.spanishFirst || config.spanishOnly,
-                ).also { loaded[nextReq] = it }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                PlaybackHub.notice(Repo.explain(e))
-                return@launch
-            }
-            val best = Repo.sortSources(list, config).firstOrNull()
-            if (best == null) {
+            val results = awaitSources(nextReq)
+            val candidates = results?.let { Repo.sortSources(it.options, config) }.orEmpty()
+            if (candidates.isEmpty()) {
                 PlaybackHub.notice("No encuentro fuentes para T$nextSeason · E${nextEpisode.episode_number}.")
+                return@launch
+            }
+            val working = Resolver.firstWorking(candidates, config)
+            val best = working.option
+            val bestUrl = working.url
+            if (best == null || bestUrl == null) {
+                PlaybackHub.notice(working.message ?: "Ninguna fuente de T$nextSeason · E${nextEpisode.episode_number} ha funcionado.")
                 return@launch
             }
             // La ficha también se queda en el episodio nuevo, para cuando vuelvas.
@@ -873,11 +883,11 @@ fun DetailScreen(
                 selected = episodes?.firstOrNull { it.episode_number == nextEpisode.episode_number } ?: selected
             }
             panelReq = nextReq
-            playOptionLater(best)
+            playOptionLater(best, bestUrl)
         }
     }
 
-    fun playOption(option: StreamOption) {
+    fun playOption(option: StreamOption, url: String) {
         val req = panelReq ?: Req(null, null)
         val episodeInfo = episodes?.firstOrNull { it.episode_number == req.episode }?.takeIf { base.isTv }
         val startMs = if (fromStart) 0 else startFor(req)
@@ -936,22 +946,69 @@ fun DetailScreen(
                 }
             }
             PlaybackHub.onNext = { playNext(req) }
-            message = ExternalPlayer.open(option.url, config.player, base.title, options)
+            message = ExternalPlayer.open(url, config.player, base.title, options)
             launching = false
         }
     }
     playOptionLater = ::playOption
 
+    /** «Reproducir»: busca, prueba las fuentes por orden hasta que una funciona y la abre. */
     fun playBest(req: Req) {
         playing = true
         message = null
         panelReq = req
-        fetch(req) { list ->
-            val best = Repo.sortSources(list, config).firstOrNull()
-            if (best == null) {
-                message = if (list.isNotEmpty()) "Tus exclusiones de Ajustes ocultan todas las fuentes." else "No hay fuentes para este título."
+        scope.launch {
+            if (!startSearch(req)) {
+                playing = false
+                return@launch
+            }
+            message = "Buscando fuentes…"
+            val results = awaitSources(req)
+            val candidates = results?.let { Repo.sortSources(it.options, config) }.orEmpty()
+            if (candidates.isEmpty()) {
+                message = when {
+                    results == null -> null
+                    results.options.isNotEmpty() -> "Tus exclusiones de Ajustes ocultan todas las fuentes."
+                    else -> "No hay fuentes para este título."
+                }
+                playing = false
+                return@launch
+            }
+            message = "Comprobando fuentes…"
+            val working = Resolver.firstWorking(candidates, config) { n, total ->
+                message = "Comprobando fuente $n de $total…"
+            }
+            val best = working.option
+            val bestUrl = working.url
+            playing = false
+            if (best == null || bestUrl == null) {
+                message = working.message ?: "Ninguna fuente ha funcionado."
             } else {
-                playOption(best)
+                message = null
+                playOption(best, bestUrl)
+            }
+        }
+    }
+
+    /** Una fuente elegida a mano en el panel: se comprueba y, si funciona, se abre. */
+    fun pickSource(option: StreamOption) {
+        playing = true
+        message = "Comprobando la fuente…"
+        scope.launch {
+            val r = try {
+                Resolver.resolve(option, config)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Resolution(null, Repo.explain(e))
+            }
+            playing = false
+            val url = r.url
+            if (url == null) {
+                message = (r.message ?: "Esta fuente no funciona.") + " Prueba otra desde «Fuentes»."
+            } else {
+                message = null
+                playOption(option, url)
             }
         }
     }
@@ -960,7 +1017,7 @@ fun DetailScreen(
         panelReq = req
         message = null
         panelOpen = true
-        fetch(req)
+        startSearch(req)
     }
 
     val poster = detail?.poster ?: base
@@ -1113,11 +1170,12 @@ fun DetailScreen(
                         }
                     }
                     Spacer(Modifier.height(12.dp))
+                    val activeResults = activeReq?.let { loaded[it] }
                     SourcesStatus(
                         message = message,
-                        busy = busy,
+                        busy = activeResults?.pending == true || (activeReq != null && activeResults == null && activeReq in started),
                         error = sourcesError,
-                        list = activeReq?.let { loaded[it] },
+                        list = activeResults?.options,
                     )
                 }
             }
@@ -1181,13 +1239,13 @@ fun DetailScreen(
             val req = panelReq
             SourcesPanel(
                 config = config,
-                list = req?.let { loaded[it] },
-                busy = busy,
+                results = req?.let { loaded[it] },
+                searching = req != null && req in started,
                 error = sourcesError,
                 subtitle = selected?.takeIf { poster.isTv }?.let { "T$season E${it.episode_number} · ${it.name}" },
                 onPick = { option ->
                     panelOpen = false
-                    playOption(option)
+                    pickSource(option)
                 },
                 onClose = { panelOpen = false },
             )
@@ -1336,8 +1394,8 @@ private fun EpisodeCard(episode: TmdbEpisodeDto, selected: Boolean, loading: Boo
 @Composable
 private fun SourcesPanel(
     config: AppConfig,
-    list: List<StreamOption>?,
-    busy: Boolean,
+    results: SourceResults?,
+    searching: Boolean,
     error: String?,
     subtitle: String?,
     onPick: (StreamOption) -> Unit,
@@ -1345,10 +1403,11 @@ private fun SourcesPanel(
 ) {
     var spanishOnly by remember { mutableStateOf(config.spanishOnly) }
     var showAll by remember { mutableStateOf(false) }
-    val sorted = list?.let { Repo.sortSources(it, config, spanishOnly, showAll) }
-    val autoPick = list?.let { Repo.sortSources(it, config).firstOrNull() }
-    val hidden = if (list != null && sorted != null && !showAll) {
-        Repo.sortSources(list, config, spanishOnly, showAll = true).size - sorted.size
+    val all = results?.options
+    val autoPick = all?.let { Repo.sortSources(it, config).firstOrNull() }
+    val shownCount = results?.sections?.sumOf { Repo.sortSources(it.options, config, spanishOnly, showAll).size } ?: 0
+    val hidden = if (results != null && !showAll) {
+        results.sections.sumOf { Repo.sortSources(it.options, config, spanishOnly, showAll = true).size } - shownCount
     } else {
         0
     }
@@ -1409,19 +1468,15 @@ private fun SourcesPanel(
             }
             Spacer(Modifier.height(14.dp))
             when {
-                error != null -> Text(error, color = AppColors.Grey)
-                sorted == null -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (busy) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                results == null && error != null -> Text(error, color = AppColors.Grey)
+                results == null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (searching) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
                     Text("Buscando fuentes…", color = AppColors.Grey)
                 }
-                sorted.isEmpty() -> Text(
-                    if (spanishOnly && !list.isNullOrEmpty()) "Ninguna fuente en castellano." else "No hay fuentes para este título.",
-                    color = AppColors.Grey,
-                )
                 else -> {
                     Text(
-                        "${sorted.size} de ${list?.size ?: sorted.size} fuentes",
+                        "$shownCount de ${all?.size ?: 0} fuentes" + if (results.pending) " · buscando en más sitios…" else "",
                         color = AppColors.Grey,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -1430,20 +1485,48 @@ private fun SourcesPanel(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         contentPadding = PaddingValues(bottom = 32.dp),
                     ) {
-                        items(sorted) { option ->
-                            Column {
-                                if (option === autoPick) {
+                        for (section in results.sections) {
+                            val sorted = Repo.sortSources(section.options, config, spanishOnly, showAll)
+                            item { SectionHeader(section.title, sorted.size, section.pending) }
+                            if (sorted.isNotEmpty()) {
+                                items(sorted) { option ->
+                                    Column {
+                                        if (option === autoPick) {
+                                            Text(
+                                                "Se reproduce con Reproducir",
+                                                color = AppColors.Accent,
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                modifier = Modifier.padding(start = 4.dp, bottom = 4.dp, top = 2.dp),
+                                            )
+                                        }
+                                        SourceRow(
+                                            option,
+                                            onCopy = {
+                                                copyToClipboard(option.magnet ?: option.url)
+                                                notice = "Enlace copiado: pégalo en tu reproductor"
+                                            },
+                                            onDiscard = {
+                                                BrokenSources.add(option.key)
+                                                notice = "Fuente descartada. Se restauran en Ajustes → Fuentes descartadas."
+                                            },
+                                        ) { onPick(option) }
+                                    }
+                                }
+                            } else {
+                                item {
+                                    val text = when {
+                                        section.pending -> "Buscando…"
+                                        section.options.isNotEmpty() ->
+                                            if (spanishOnly) "Ninguna en castellano." else "Ocultas por tus exclusiones."
+                                        else -> section.note ?: "Sin resultados"
+                                    }
                                     Text(
-                                        "Se reproduce con Reproducir",
-                                        color = AppColors.Accent,
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        modifier = Modifier.padding(start = 4.dp, bottom = 4.dp, top = 2.dp),
+                                        text,
+                                        color = AppColors.Grey,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
                                     )
                                 }
-                                SourceRow(option, onCopy = {
-                                    copyToClipboard(option.url)
-                                    notice = "Enlace copiado: pégalo en tu reproductor"
-                                }) { onPick(option) }
                             }
                         }
                     }
@@ -1453,8 +1536,28 @@ private fun SourcesPanel(
     }
 }
 
+/** Cabecera de la sección de un buscador: su nombre, cuántas fuentes ha dado y una rueda mientras busca. */
 @Composable
-private fun SourceRow(option: StreamOption, onCopy: () -> Unit, onClick: () -> Unit) {
+private fun SectionHeader(title: String, count: Int, pending: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 10.dp, start = 2.dp)) {
+        Text(
+            title.uppercase(),
+            color = Color.White,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold, letterSpacing = 1.sp),
+        )
+        if (count > 0) {
+            Spacer(Modifier.width(8.dp))
+            Text(count.toString(), color = AppColors.Grey, style = MaterialTheme.typography.labelLarge)
+        }
+        if (pending) {
+            Spacer(Modifier.width(10.dp))
+            CircularProgressIndicator(color = Color.White.copy(alpha = 0.8f), strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun SourceRow(option: StreamOption, onCopy: () -> Unit, onDiscard: () -> Unit, onClick: () -> Unit) {
     val hover = rememberHover(true, onClick)
     val fg = if (hover.hovered) Color.Black else Color.White
     val sub = if (hover.hovered) Color.Black.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.55f)
@@ -1487,6 +1590,7 @@ private fun SourceRow(option: StreamOption, onCopy: () -> Unit, onClick: () -> U
                         option.size.ifBlank { null },
                         option.lang.badge.ifBlank { null },
                         option.provider.ifBlank { null },
+                        if (option.packSeason != null) "pack" else null,
                     ).joinToString(" · "),
                     color = fg,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
@@ -1509,11 +1613,14 @@ private fun SourceRow(option: StreamOption, onCopy: () -> Unit, onClick: () -> U
                 text = option.seeds?.let { "$it seeds · ${option.release}" } ?: option.release.ifBlank { option.name },
                 color = sub,
                 style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         Spacer(Modifier.width(8.dp))
-        PillChip("Copiar", selected = false, onClick = onCopy)
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            PillChip("Copiar", selected = false, onClick = onCopy)
+            PillChip("Descartar", selected = false, onClick = onDiscard)
+        }
     }
 }

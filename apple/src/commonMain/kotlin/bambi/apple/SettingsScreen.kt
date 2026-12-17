@@ -154,6 +154,7 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
     var status by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
     var exclusionsOpen by remember { mutableStateOf(config.hasExclusions) }
+    var addonDraft by remember { mutableStateOf(config.addonUrls) }
     val debrid = config.debrid
 
     Box(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), contentAlignment = Alignment.TopCenter) {
@@ -303,6 +304,59 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                     selected = config.maxSizeGb,
                     onSelect = { onChange(config.copy(maxSizeGb = it)) },
                 )
+            }
+
+            // ── Buscadores ──
+            SettingsSection("Buscadores de fuentes") {
+                Caption("Bambi busca a la vez en todos los buscadores activos y enseña cada uno en su sección; cada sección aparece en cuanto responde. Apaga los que no te interesen.")
+                Spacer(Modifier.height(10.dp))
+                Sources.providers.forEach { (id, title, text) ->
+                    ToggleRow(title, text, id in config.providers) { on ->
+                        onChange(config.copy(providers = if (on) config.providers + id else config.providers - id))
+                    }
+                }
+                Label("Addons de Stremio (AIOStreams u otros)")
+                Caption("Pega la dirección del manifiesto del addon (acaba en manifest.json), una por línea. Cada addon sale en su propia sección.")
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = addonDraft,
+                    onValueChange = { addonDraft = it },
+                    label = { Text("Direcciones de addons") },
+                    minLines = 2,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.None,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Uri,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillChip("Pegar", selected = false, onClick = {
+                        readClipboard()?.trim()?.takeIf { it.isNotEmpty() }?.let { pasted ->
+                            addonDraft = if (addonDraft.isBlank()) pasted else addonDraft.trim() + "\n" + pasted
+                        }
+                    })
+                    PillChip("Guardar addons", selected = false, onClick = { onChange(config.copy(addonUrls = addonDraft.trim())) })
+                    if (addonDraft.isNotEmpty()) PillChip("Borrar", selected = false, onClick = {
+                        addonDraft = ""
+                        onChange(config.copy(addonUrls = ""))
+                    })
+                }
+                Spacer(Modifier.height(18.dp))
+                Label("Fuentes descartadas")
+                val brokenCount = BrokenSources.keys.size
+                Caption(
+                    if (brokenCount == 0) {
+                        "No has descartado ninguna. En la lista de fuentes, «Descartar» esconde una fuente que no funciona."
+                    } else {
+                        "Has descartado $brokenCount fuente(s) que no funcionaban: ya no salen en las listas."
+                    },
+                )
+                if (brokenCount > 0) {
+                    Spacer(Modifier.height(8.dp))
+                    PillChip("Restaurar todas", selected = false, onClick = { BrokenSources.clear() })
+                }
             }
 
             // ── Exclusiones ──
