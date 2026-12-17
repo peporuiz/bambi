@@ -46,10 +46,14 @@ data class AppConfig(
     val spanishOnly: Boolean = false,
     /** Solo enseña las fuentes que ya están en caché del servicio debrid. */
     val onlyCached: Boolean = false,
+    /** Si ninguna fuente está en caché, descargar la mejor en el servicio debrid y esperar a que esté lista. */
+    val downloadUncached: Boolean = true,
     /** auto, 4k, 1080p o 720p */
     val preferredQuality: String = "auto",
     /** Tamaño máximo en GB; 0 = sin límite. */
     val maxSizeGb: Int = 0,
+    /** Tamaño máximo en GB de lo que se descarga al dispositivo con «Descargar»; 0 = sin límite. */
+    val downloadMaxGb: Int = 8,
     /** Nombres de [com.shieldstream.tv.model.Quality] excluidos. */
     val excludedQualities: Set<String> = emptySet(),
     /** Nombres de [com.shieldstream.tv.model.HdrType] excluidos. */

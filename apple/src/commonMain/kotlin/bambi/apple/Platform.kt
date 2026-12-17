@@ -113,8 +113,18 @@ object PlaybackHub {
     /** Lo pone la parte Swift: enseña un aviso corto en el reproductor (por ejemplo, "No hay más episodios"). */
     var sendNotice: ((String) -> Unit)? = null
 
+    /** Lo llama el reproductor cuando no hay audio ni subtítulos en español y quiere buscar unos en internet. */
+    var onSubtitles: (() -> Unit)? = null
+
+    /** Lo pone la parte Swift: carga en el reproductor un archivo de subtítulos (la ruta del .srt). */
+    var sendSubtitle: ((String) -> Unit)? = null
+
     fun requestNext() {
         onNext?.invoke()
+    }
+
+    fun requestSubtitles() {
+        onSubtitles?.invoke()
     }
 
     fun notice(text: String) {

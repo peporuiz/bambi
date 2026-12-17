@@ -69,6 +69,7 @@ sealed interface Screen {
     data object Search : Screen
     data object Settings : Screen
     data object MyList : Screen
+    data object Downloads : Screen
     data class Category(val spec: Repo.CategorySpec) : Screen
     data class Detail(val poster: Poster, val resume: ResumeEntry? = null) : Screen
     data class PersonPage(val person: Person) : Screen
@@ -248,9 +249,9 @@ private fun Modifier.edgeSwipeBack(enabled: Boolean, onBack: () -> Unit): Modifi
         this
     } else {
         pointerInput(onBack) {
-            val edge = 28.dp.toPx()
-            val trigger = 80.dp.toPx()
-            val grab = 10.dp.toPx()
+            val edge = 44.dp.toPx()
+            val trigger = 70.dp.toPx()
+            val grab = 8.dp.toPx()
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                 if (down.position.x > edge) return@awaitEachGesture
@@ -295,6 +296,8 @@ private fun AppContent(state: AppState) {
                 if (layout.compact) {
                     PhoneTopBar(
                         onBack = if (state.stack.size > 1) ({ state.back() }) else null,
+                        downloadsSelected = base == Screen.Downloads,
+                        onDownloads = { state.go(Screen.Downloads) },
                         settingsSelected = base == Screen.Settings,
                         onSettings = { state.go(Screen.Settings) },
                         profile = state.active,
@@ -381,6 +384,7 @@ private fun ScreenContent(state: AppState, top: Screen) {
         Screen.Search -> SearchScreen(state.config, state.search) { state.push(Screen.Detail(it)) }
         Screen.Settings -> SettingsScreen(state.config) { state.update(it) }
         Screen.MyList -> MyListScreen(state.library) { state.push(Screen.Detail(it)) }
+        Screen.Downloads -> DownloadsScreen(state.config, state.library) { state.push(Screen.Detail(it)) }
         is Screen.Category -> CategoryScreen(top.spec, state.config) { state.push(Screen.Detail(it)) }
         is Screen.Detail -> DetailScreen(
             base = top.poster,
@@ -406,6 +410,8 @@ private fun ScreenContent(state: AppState, top: Screen) {
 @Composable
 private fun PhoneTopBar(
     onBack: (() -> Unit)?,
+    downloadsSelected: Boolean,
+    onDownloads: () -> Unit,
     settingsSelected: Boolean,
     onSettings: () -> Unit,
     profile: Profile,
@@ -421,6 +427,8 @@ private fun PhoneTopBar(
         }
         BrandMark(compact = true)
         Spacer(Modifier.weight(1f))
+        TopBarItem(null, Glyph.Download, downloadsSelected, onDownloads)
+        Spacer(Modifier.width(4.dp))
         TopBarItem(null, Glyph.Settings, settingsSelected, onSettings)
         Spacer(Modifier.width(4.dp))
         ProfileButton(profile, onProfile)
@@ -520,6 +528,8 @@ private fun TabletTopBar(
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            TopBarItem(null, Glyph.Download, selected == Screen.Downloads) { onSelect(Screen.Downloads) }
+            Spacer(Modifier.width(6.dp))
             TopBarItem(null, Glyph.Settings, selected == Screen.Settings) { onSelect(Screen.Settings) }
             Spacer(Modifier.width(10.dp))
             ProfileButton(profile, onProfile)

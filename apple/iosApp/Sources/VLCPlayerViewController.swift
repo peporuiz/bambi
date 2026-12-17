@@ -224,6 +224,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     var onDuration: ((Int) -> Void)?
     /// Kotlin busca el siguiente episodio y lo manda con `switchTo`.
     var onNext: (() -> Void)?
+    /// Sin audio ni subtítulos en español dentro del vídeo: Kotlin busca unos en internet y los manda con `attachSubtitle`.
+    var onNeedSubtitles: (() -> Void)?
 
     private let videoView = UIView()
     private let controls = UIView()
@@ -237,6 +239,11 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private let centerStack = UIStackView()
     private var speedButton = UIButton(type: .system)
     private var tracksButton = UIButton(type: .system)
+    private var nextActionButton = UIButton(type: .system)
+    private let actionsStack = UIStackView()
+    private var actionGaps: [UIView] = []
+    private var lastCompact: Bool?
+    private var skipBottom: NSLayoutConstraint?
     private let slider = UISlider()
     private let elapsedLabel = UILabel()
     private let remainingLabel = UILabel()
@@ -273,8 +280,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     private var panelTap: UITapGestureRecognizer?
     private var panelStack: UIStackView?
 
-    /// Cuántas pasadas del reloj (0,5 s cada una) se queda un botón de saltar si no se pulsa: 10 segundos.
-    private let skipVisibleTicks = 20
+    /// Cuántas pasadas del reloj (0,5 s cada una) se queda un botón de saltar si no se pulsa: 25 segundos.
+    private let skipVisibleTicks = 50
 
     /// Color de los iconos grandes: rojo o blanco, según Ajustes.
     private var accent: UIColor { plan.redButtons ? netflixRed : .white }
@@ -546,10 +553,19 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         // Abre un panel superpuesto con las pistas (como Netflix), no un menú desplegable.
         tracksButton.showsMenuAsPrimaryAction = false
         tracksButton.addTarget(self, action: #selector(showTracksPanel), for: .touchUpInside)
-        // Los dos botones quedan centrados: un hueco flexible de igual tamaño a cada lado.
+        // Siguiente episodio, al lado de Audio y subtítulos (solo en series con un episodio después).
+        nextActionButton = actionButton(title: "Siguiente episodio", icon: "forward.end.fill")
+        nextActionButton.showsMenuAsPrimaryAction = false
+        nextActionButton.addTarget(self, action: #selector(nextTapped), for: .touchUpInside)
+        nextActionButton.isHidden = plan.nextLabel.isEmpty
+        // Los botones quedan centrados: un hueco flexible de igual tamaño a cada lado (en vertical se quitan y se reparten a partes iguales).
         let leftGap = UIView()
         let rightGap = UIView()
-        let actions = UIStackView(arrangedSubviews: [leftGap, speedButton, tracksButton, rightGap])
+        actionGaps = [leftGap, rightGap]
+        for item in [leftGap, speedButton, tracksButton, nextActionButton, rightGap] {
+            actionsStack.addArrangedSubview(item)
+        }
+        let actions = actionsStack
         actions.axis = .horizontal
         actions.alignment = .center
         actions.spacing = 28
@@ -572,7 +588,10 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         view.addSubview(skipStack)
 
         let guide = view.safeAreaLayoutGuide
+        let skipBottomConstraint = skipStack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -112)
+        skipBottom = skipBottomConstraint
         NSLayoutConstraint.activate([
+            skipBottomConstraint,
             topShade.topAnchor.constraint(equalTo: controls.topAnchor),
             topShade.leadingAnchor.constraint(equalTo: controls.leadingAnchor),
             topShade.trailingAnchor.constraint(equalTo: controls.trailingAnchor),
@@ -582,7 +601,6 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
             bottomShade.trailingAnchor.constraint(equalTo: controls.trailingAnchor),
             bottomShade.heightAnchor.constraint(equalToConstant: 230),
             skipStack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
-            skipStack.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -112),
             top.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
             top.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 20),
             top.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -20),
@@ -748,6 +766,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         nextButton.isEnabled = true
         nextButton.configuration?.title = "Siguiente episodio"
         nextButton.configuration?.subtitle = plan.nextLabel
+        nextActionButton.isEnabled = true
+        nextActionButton.configuration?.title = "Siguiente episodio"
     }
 
     @objc private func nextTapped() {
@@ -755,6 +775,8 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         nextBusy = true
         nextButton.isEnabled = false
         nextButton.configuration?.title = "Buscando…"
+        nextActionButton.isEnabled = false
+        nextActionButton.configuration?.title = "Buscando…"
         // El episodio que se deja se da por visto (Kotlin guarda "el siguiente" como lo próximo por ver).
         reportProgress(finished: true)
         onNext?()
@@ -811,6 +833,7 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     func applyPlan(_ newPlan: PlaybackPlan) {
         plan = newPlan
         if !nextBusy { nextButton.configuration?.subtitle = newPlan.nextLabel }
+        nextActionButton.isHidden = newPlan.nextLabel.isEmpty
         if let recap = newPlan.recap {
             recapSlot.startMs = recap.start
             recapSlot.endMs = recap.end
@@ -832,7 +855,12 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
 
     /// Cada medio segundo: enseña el botón cuando empieza su tramo, y lo quita al pulsarlo, al acabar el tramo o a los 10 s.
     private func updateSkipButtons(elapsedMs: Int) {
-        for slot in [recapSlot!, introSlot!, fixedSlot!] where slot.hasData && !slot.dismissed {
+        for slot in [recapSlot!, introSlot!, fixedSlot!] where slot.hasData {
+            if slot.dismissed {
+                // Si el usuario retrocede antes del tramo, el botón vuelve a poder salir.
+                if elapsedMs < slot.startMs - 2_000 { slot.dismissed = false }
+                continue
+            }
             let inWindow = elapsedMs >= slot.startMs && elapsedMs < slot.endMs - 1_500
             if inWindow {
                 if !slot.visible {
@@ -1081,9 +1109,20 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
         // No hay audio en español: se avisa y, si se pidió, se ponen subtítulos en español.
         if plan.subsFallback, enableSpanishSubtitles() {
             toast("Esta fuente no trae audio en castellano · subtítulos en español activados", seconds: 5)
+        } else if plan.subsFallback, let ask = onNeedSubtitles {
+            // Ni audio ni subtítulos en español dentro del vídeo: se buscan subtítulos en internet.
+            toast("Sin audio en castellano · buscando subtítulos en español…", seconds: 6)
+            ask()
         } else {
             toast("Esta fuente no trae audio en castellano · prueba otra de la lista", seconds: 5)
         }
+    }
+
+    /// Kotlin ha descargado unos subtítulos en español: se cargan en el vídeo y se activan.
+    func attachSubtitle(path: String) {
+        let file = URL(fileURLWithPath: path)
+        _ = player.addPlaybackSlave(file, type: .subtitle, enforce: true)
+        toast("Subtítulos en español activados", seconds: 4)
     }
 
     private func enableSpanishSubtitles() -> Bool {
@@ -1296,6 +1335,35 @@ final class VLCPlayerViewController: UIViewController, VLCMediaPlayerDelegate, U
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         if tracksPanel != nil { layoutPanelAxis() }
+        updateActionsLayout()
+    }
+
+    /// En vertical en iPhone no caben tres botones con el icono al lado del texto: el icono pasa encima y se reparten a partes iguales.
+    private func updateActionsLayout() {
+        let compact = view.bounds.width < 700
+        guard compact != lastCompact else { return }
+        lastCompact = compact
+        actionsStack.distribution = compact ? .fillEqually : .fill
+        actionsStack.spacing = compact ? 4 : 28
+        for gap in actionGaps { gap.isHidden = compact }
+        skipBottom?.constant = compact ? -150 : -112
+        for button in [speedButton, tracksButton, nextActionButton] {
+            guard var config = button.configuration else { continue }
+            config.imagePlacement = compact ? .top : .leading
+            config.imagePadding = compact ? 4 : 8
+            config.titleAlignment = .center
+            config.titleLineBreakMode = .byWordWrapping
+            config.contentInsets = compact
+                ? NSDirectionalEdgeInsets(top: 6, leading: 2, bottom: 6, trailing: 2)
+                : NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+            let size: CGFloat = compact ? 12 : 15
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
+                var updated = attributes
+                updated.font = UIFont.systemFont(ofSize: size, weight: .bold)
+                return updated
+            }
+            button.configuration = config
+        }
     }
 
     @objc private func tracksPanelTapped() {

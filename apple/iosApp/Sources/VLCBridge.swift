@@ -18,6 +18,23 @@ enum VLCBridge {
                 current?.handleNotice(text)
             }
         }
+        // Descargas al dispositivo: Kotlin pide empezar, cancelar o borrar y Swift lo hace en segundo plano.
+        PlayerBridge.shared.startDownload = { id, link, fileName in
+            DownloadManager.shared.start(id: id, link: link, fileName: fileName)
+        }
+        PlayerBridge.shared.cancelDownload = { id in
+            DownloadManager.shared.cancel(id: id)
+        }
+        PlayerBridge.shared.deleteDownload = { fileName in
+            DownloadManager.shared.delete(fileName: fileName)
+        }
+        DownloadManager.shared.restore()
+        // Subtítulos en español descargados por Kotlin (ruta del archivo .srt).
+        PlayerBridge.shared.attachSubtitle = { path in
+            DispatchQueue.main.async {
+                current?.attachSubtitle(path: path)
+            }
+        }
         // Kotlin manda tiempos de saltar más ajustados cuando ya sabe cuánto dura el vídeo.
         PlayerBridge.shared.updatePlan = { json in
             DispatchQueue.main.async {
@@ -44,6 +61,9 @@ enum VLCBridge {
         }
         player.onNext = {
             PlayerBridge.shared.requestNext()
+        }
+        player.onNeedSubtitles = {
+            PlayerBridge.shared.requestSubtitles()
         }
         current = player
         host.present(player, animated: true)

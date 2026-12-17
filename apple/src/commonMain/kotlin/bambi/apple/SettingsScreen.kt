@@ -298,11 +298,20 @@ fun SettingsScreen(config: AppConfig, onChange: (AppConfig) -> Unit) {
                 ToggleRow("Solo fuentes en caché", "Enseña solo las que tu servicio ya tiene listas (⚡), para empezar al instante.", config.onlyCached) {
                     onChange(config.copy(onlyCached = it))
                 }
+                ToggleRow("Descargar las que no están en caché", "Si ninguna fuente está lista, Reproducir descarga la mejor en tu servicio y espera (hasta unos 4 minutos).", config.downloadUncached) {
+                    onChange(config.copy(downloadUncached = it))
+                }
                 Label("Tamaño máximo")
                 Choice(
                     options = listOf("Sin límite" to 0, "5 GB" to 5, "10 GB" to 10, "20 GB" to 20, "40 GB" to 40),
                     selected = config.maxSizeGb,
                     onSelect = { onChange(config.copy(maxSizeGb = it)) },
+                )
+                Label("Tamaño máximo de las descargas al dispositivo")
+                Choice(
+                    options = listOf("Sin límite" to 0, "2 GB" to 2, "4 GB" to 4, "8 GB" to 8, "15 GB" to 15),
+                    selected = config.downloadMaxGb,
+                    onSelect = { onChange(config.copy(downloadMaxGb = it)) },
                 )
             }
 
